@@ -27,9 +27,21 @@ class Settings(BaseSettings):
     FRONTEND_URL: str = "http://localhost:5174"
     ALLOWED_ORIGINS: str = "http://localhost:5173,http://localhost:5174,http://127.0.0.1:5173,http://127.0.0.1:5174"
 
+    def model_post_init(self, __context):
+        if isinstance(self.SUPABASE_URL, str):
+            self.SUPABASE_URL = self.SUPABASE_URL.strip("\"' ")
+        if isinstance(self.SUPABASE_SERVICE_ROLE_KEY, str):
+            self.SUPABASE_SERVICE_ROLE_KEY = self.SUPABASE_SERVICE_ROLE_KEY.strip("\"' ")
+        if isinstance(self.GEMINI_API_KEY, str):
+            self.GEMINI_API_KEY = self.GEMINI_API_KEY.strip("\"' ")
+        if isinstance(self.DATABASE_URL, str):
+            self.DATABASE_URL = self.DATABASE_URL.strip("\"' ")
+        if isinstance(self.FRONTEND_URL, str):
+            self.FRONTEND_URL = self.FRONTEND_URL.strip("\"' ")
+
     @property
     def origins_list(self) -> List[str]:
-        return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
+        return [origin.strip("\"' ") for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
 
     class Config:
         env_file = os.path.join(BASE_DIR, ".env")
