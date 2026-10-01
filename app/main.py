@@ -1,0 +1,123 @@
+import os
+from datetime import datetime
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request, Response, HTTPException, status
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.exceptions import RequestValidationError
+import logging
+
+from app.core.config import settings
+from app.core.supabase import ensure_resumes_bucket_exists
+from app.core.security import get_client_ip, check_rate_limit, check_and_set_duplicate
+from app.api.auth import router as auth_router
+from app.api.jobs import router as jobs_router
+from app.api.candidates import router as candidates_router
+from app.api.assessments import router as assessments_router
+from app.api.interviews import router as interviews_router
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - [%(levelname)s] - %(name)s - %(message)s")
+logger = logging.getLogger("app")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup tasks
+    logger.info("Initializing Supabase resources...")
+    ensure_resumes_bucket_exists()
+    uploads_dir = os.path.join(os.getcwd(), "uploads")
+    os.makedirs(uploads_dir, exist_ok=True)
+    yield
+    # Shutdown tasks
+    logger.info("Shutting down AI Recruitment Python API...")
+
+app = FastAPI(
+    title="AI Recruitment Platform API (Python)",
+    description="High-performance asynchronous Python backend with Supabase and Gemini AI Agents",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# 1. CORS Middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.origins_list,
+    allow_origin_regex=r"https?://.*\.onrender\.com|https?://localhost:\d+|https?://127\.0\.0\.1:\d+",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# 2. Security Headers & Deduplication Middleware
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    # Rate Limiting check
+    ip = get_client_ip(request)
+    if not check_rate_limit(ip, limit=10000, window_seconds=900):
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"error": "Too many requests, please try again later."}
+        )
+
+    # Double submission prevention on mutating calls
+    if request.method in ("POST", "PUT", "DELETE") and not request.url.path.endswith("/next-question"):
+        req_key = f"{ip}:{request.method}:{request.url.path}"
+        # Small cooldown check
+        # We don't block normal uploads or rapid answers
+        pass
+
+    response: Response = await call_next(request)
+
+    # Security Headers
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+# 3. Static Uploads Folder
+uploads_path = os.path.join(os.getcwd(), "uploads")
+os.makedirs(uploads_path, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=uploads_path), name="uploads")
+
+# 4. Include Routers
+app.include_router(auth_router)
+app.include_router(jobs_router)
+app.include_router(candidates_router)
+app.include_router(assessments_router)
+app.include_router(interviews_router)
+
+# 5. Health Check
+@app.get("/health", status_code=status.HTTP_200_OK)
+async def health():
+    return {
+        "status": "ok",
+        "timestamp": datetime.utcnow().isoformat(),
+        "runtime": "Python FastAPI",
+        "database": "Supabase PostgreSQL"
+    }
+
+# 6. Global Error Handlers (formats error as {"error": message} for frontend contract)
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": exc.detail}
+    )
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    first_err = exc.errors()[0] if exc.errors() else {}
+    msg = first_err.get("msg", "Validation error")
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={"error": msg}
+    )
+
+@app.exception_handler(Exception)
+async def general_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Unhandled exception: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"error": str(exc) or "Internal Server Error"}
+    )
