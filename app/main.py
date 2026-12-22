@@ -39,10 +39,18 @@ app = FastAPI(
 )
 
 # 1. CORS Middleware
+cors_origins = [o for o in settings.origins_list if o != "*"]
+if settings.FRONTEND_URL:
+    fe_url = settings.FRONTEND_URL.strip()
+    if fe_url and not fe_url.startswith(("http://", "https://")):
+        fe_url = f"https://{fe_url}"
+    if fe_url not in cors_origins:
+        cors_origins.append(fe_url)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.origins_list,
-    allow_origin_regex=r"https?://localhost:\d+|https?://127\.0\.0\.1:\d+",
+    allow_origins=cors_origins,
+    allow_origin_regex=r"https://ai-recruitment.*\.onrender\.com|https?://localhost:\d+|https?://127\.0\.0\.1:\d+",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
