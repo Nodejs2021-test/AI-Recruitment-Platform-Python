@@ -31,7 +31,7 @@ async def submit_slots(
 
 @router.get("/slots", status_code=status.HTTP_200_OK)
 async def get_slots(current_user: dict = Depends(require_role([Roles.CANDIDATE]))):
-    return await InterviewService.getCandidateSlots(user_id=current_user["id"])
+    return await InterviewService.get_candidate_slots(user_id=current_user["id"])
 
 @router.get("/session/{applicationId}", status_code=status.HTTP_200_OK)
 async def get_session(
@@ -43,7 +43,8 @@ async def get_session(
     return await InterviewService.get_interview_session(
         application_id=applicationId,
         greeting=greeting,
-        start_session=start
+        start_session=start,
+        user_id=current_user["id"]
     )
 
 @router.post("/next-question", status_code=status.HTTP_200_OK)
@@ -54,7 +55,8 @@ async def next_question(
     return await InterviewService.generate_next_question(
         application_id=payload.applicationId,
         answers=payload.answers,
-        time_greeting=payload.timeGreeting
+        time_greeting=payload.timeGreeting,
+        user_id=current_user["id"]
     )
 
 @router.post("/submit-session", status_code=status.HTTP_200_OK)
@@ -64,7 +66,8 @@ async def submit_session(
 ):
     return await InterviewService.submit_interview_answers(
         application_id=payload.applicationId,
-        answers=payload.answers
+        answers=payload.answers,
+        user_id=current_user["id"]
     )
 
 @router.post("/evaluate/{applicationId}", status_code=status.HTTP_200_OK)
@@ -77,7 +80,8 @@ async def evaluate_interview(
     return await InterviewService.evaluate_interview(
         application_id=applicationId,
         ip=ip,
-        hr_user_id=current_user["id"]
+        hr_user_id=current_user["id"],
+        user_id=current_user["id"]
     )
 
 # --- HR / ADMIN ENDPOINTS ---

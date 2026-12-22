@@ -18,7 +18,7 @@ class CandidateService:
     @staticmethod
     async def apply_for_job(job_id: int, user_id: int, ip: Optional[str] = None) -> dict:
         cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
-        candidate = cand_res.data
+        candidate = cand_res.data if cand_res else None
         if not candidate:
             c_ins = supabase_admin.table("candidates").insert({"userId": user_id}).execute()
             candidate = c_ins.data[0] if c_ins.data else None
@@ -36,7 +36,7 @@ class CandidateService:
             raise HTTPException(status_code=404, detail="Job not found")
 
         resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single().execute()
-        resume = resume_res.data
+        resume = resume_res.data if resume_res else None
         if not resume:
             raise HTTPException(status_code=400, detail="No stored CV found. Please upload a CV first during registration or on your profile.")
 
@@ -149,7 +149,7 @@ class CandidateService:
             skill_names.append(name)
 
             sk_res = supabase_admin.table("skills").select("*").eq("name", name).maybe_single().execute()
-            sk = sk_res.data
+            sk = sk_res.data if sk_res else None
             if not sk:
                 ins = supabase_admin.table("skills").insert({"name": name}).execute()
                 sk = ins.data[0] if ins.data else None
@@ -201,7 +201,7 @@ class CandidateService:
     @staticmethod
     async def update_candidate_cv(file_bytes: bytes, file_name: str, content_type: str, user_id: int, ip: Optional[str] = None) -> dict:
         cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
-        candidate = cand_res.data
+        candidate = cand_res.data if cand_res else None
         if not candidate:
             raise HTTPException(status_code=404, detail="Candidate profile not found")
 
@@ -260,7 +260,7 @@ class CandidateService:
                 continue
 
             sk_res = supabase_admin.table("skills").select("*").eq("name", skill_name).maybe_single().execute()
-            sk = sk_res.data
+            sk = sk_res.data if sk_res else None
             if not sk:
                 ins = supabase_admin.table("skills").insert({"name": skill_name}).execute()
                 sk = ins.data[0] if ins.data else None
@@ -312,7 +312,7 @@ class CandidateService:
                 score_val = score_val * 2
 
             sk_res = supabase_admin.table("skills").select("*").eq("name", skill_name).maybe_single().execute()
-            sk = sk_res.data
+            sk = sk_res.data if sk_res else None
             if not sk:
                 ins = supabase_admin.table("skills").insert({"name": skill_name}).execute()
                 sk = ins.data[0] if ins.data else None
@@ -405,7 +405,7 @@ class CandidateService:
     @staticmethod
     async def delete_candidate_account(user_id: int, supabase_uid: str, ip: Optional[str] = None) -> dict:
         cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
-        candidate = cand_res.data
+        candidate = cand_res.data if cand_res else None
         if not candidate:
             raise HTTPException(status_code=404, detail="Candidate profile not found")
 
@@ -473,7 +473,7 @@ class CandidateService:
     @staticmethod
     async def get_candidate_applications(user_id: int) -> List[dict]:
         cand_res = supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single().execute()
-        candidate = cand_res.data
+        candidate = cand_res.data if cand_res else None
         if not candidate:
             return []
 
@@ -569,7 +569,7 @@ class CandidateService:
                 raise HTTPException(status_code=404, detail="Candidate profile not found")
 
             resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single().execute()
-            resume = resume_res.data
+            resume = resume_res.data if resume_res else None
             if not resume:
                 raise HTTPException(status_code=400, detail="No stored CV found. Please upload a CV first.")
 

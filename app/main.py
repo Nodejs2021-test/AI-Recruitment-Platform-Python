@@ -42,7 +42,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.origins_list,
-    allow_origin_regex=r"https?://.*\.onrender\.com|https?://localhost:\d+|https?://127\.0\.0\.1:\d+",
+    allow_origin_regex=r"https?://localhost:\d+|https?://127\.0\.0\.1:\d+",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -119,5 +119,5 @@ async def general_exception_handler(request: Request, exc: Exception):
     logger.error(f"Unhandled exception: {exc}", exc_info=True)
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content={"error": str(exc) or "Internal Server Error"}
+        content={"error": "Internal Server Error"}
     )

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any
 from fastapi import HTTPException
 from app.core.config import settings
-from app.core.constants import AssessmentStatus, ApplicationStatus
+from app.core.constants import AssessmentStatus, ApplicationStatus, Roles
 from app.core.supabase import supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
@@ -241,7 +241,22 @@ class AssessmentService:
         logger.info(f"[BACKGROUND] Assessment {assessment_id}: All questions generated.")
 
     @staticmethod
-    async def get_assessment_questions(assessment_id: int) -> List[dict]:
+    def _verify_assessment_owner(assessment_id: int, user_id: Optional[int]):
+        if user_id is None:
+            return
+        res = supabase_admin.table("assessments").select(
+            "id, application:applications(candidate:candidates(userId))"
+        ).eq("id", assessment_id).single().execute()
+        ass = res.data
+        if not ass:
+            raise HTTPException(status_code=404, detail="Assessment not found")
+        owner_id = (ass.get("application") or {}).get("candidate", {}).get("userId")
+        if owner_id != user_id:
+            raise HTTPException(status_code=403, detail="Access denied: Not your assessment")
+
+    @staticmethod
+    async def get_assessment_questions(assessment_id: int, user_id: Optional[int] = None) -> List[dict]:
+        AssessmentService._verify_assessment_owner(assessment_id, user_id)
         res = supabase_admin.table("questions").select("*").eq("assessmentId", assessment_id).order("id").execute()
         questions = res.data or []
         output = []
@@ -262,7 +277,8 @@ class AssessmentService:
         return output
 
     @staticmethod
-    async def save_assessment_answer(assessment_id: int, question_id: int, selected_option: str) -> bool:
+    async def save_assessment_answer(assessment_id: int, question_id: int, selected_option: str, user_id: Optional[int] = None) -> bool:
+        AssessmentService._verify_assessment_owner(assessment_id, user_id)
         ass_res = supabase_admin.table("assessments").select("*").eq("id", assessment_id).single().execute()
         assessment = ass_res.data
         if not assessment:
@@ -278,7 +294,7 @@ class AssessmentService:
         correct_flag = is_answer_correct(selected_option, question.get("correctAnswer", ""))
 
         existing_res = supabase_admin.table("answers").select("id").eq("assessmentId", assessment_id).eq("questionId", question_id).maybe_single().execute()
-        existing = existing_res.data
+        existing = existing_res.data if existing_res else None
 
         if existing:
             supabase_admin.table("answers").update({
@@ -296,7 +312,8 @@ class AssessmentService:
         return True
 
     @staticmethod
-    async def submit_and_grade_assessment(assessment_id: int, hr_user_id: int, ip: Optional[str] = None) -> dict:
+    async def submit_and_grade_assessment(assessment_id: int, hr_user_id: int, ip: Optional[str] = None, user_id: Optional[int] = None) -> dict:
+        AssessmentService._verify_assessment_owner(assessment_id, user_id)
         ass_res = supabase_admin.table("assessments").select("""
             *,
             application:applications(
@@ -321,7 +338,11 @@ class AssessmentService:
         final_score = round((correct_count / max(1, total_questions)) * 100)
 
         recommendation = "SHORTLIST" if final_score >= 70 else ("REVIEW" if final_score >= 50 else "REJECT")
-        new_status = ApplicationStatus.ASSESSMENT_QUALIFIED if final_score >= 70 else ApplicationStatus.REJECTED
+        new_status = (
+            ApplicationStatus.ASSESSMENT_QUALIFIED
+            if final_score >= 70
+            else (ApplicationStatus.HR_REVIEW if final_score >= 50 else ApplicationStatus.REJECTED)
+        )
 
         # Update assessment
         supabase_admin.table("assessments").update({
@@ -440,7 +461,7 @@ class AssessmentService:
     @staticmethod
     async def get_candidate_tests(user_id: int) -> List[dict]:
         cand_res = supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single().execute()
-        candidate = cand_res.data
+        candidate = cand_res.data if cand_res else None
         if not candidate:
             return []
 
@@ -474,9 +495,16 @@ class AssessmentService:
                 time_taken = "In progress"
 
             score = app.get("score") if app.get("score") is not None else (assessment.get("score") if assessment else None)
-            is_qual = app.get("status") == ApplicationStatus.ASSESSMENT_QUALIFIED or (score is not None and score >= 50)
-            is_fail = app.get("status") in ("ASSESSMENT_FAILED", ApplicationStatus.REJECTED) or (score is not None and score < 50)
-            pass_fail = "QUALIFIED" if is_qual else ("FAILED" if is_fail else "PENDING")
+            if score is not None:
+                pass_fail = "QUALIFIED" if score >= 70 else ("REVIEW" if score >= 50 else "FAILED")
+            elif app.get("status") == ApplicationStatus.ASSESSMENT_QUALIFIED:
+                pass_fail = "QUALIFIED"
+            elif app.get("status") == ApplicationStatus.HR_REVIEW:
+                pass_fail = "REVIEW"
+            elif app.get("status") in ("ASSESSMENT_FAILED", ApplicationStatus.REJECTED):
+                pass_fail = "FAILED"
+            else:
+                pass_fail = "PENDING"
 
             job = app.get("job") or {}
             output.append({
@@ -494,7 +522,7 @@ class AssessmentService:
         return output
 
     @staticmethod
-    async def get_test_report(application_id: int, requesting_user_id: Optional[int] = None) -> dict:
+    async def get_test_report(application_id: int, requesting_user_id: Optional[int] = None, requesting_user_role: Optional[str] = None) -> dict:
         app_res = supabase_admin.table("applications").select("""
             *,
             job:jobs(*),
@@ -509,6 +537,11 @@ class AssessmentService:
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Test report not found for this application")
+
+        role_upper = (requesting_user_role or "").upper()
+        owner_id = (application.get("candidate") or {}).get("userId")
+        if requesting_user_id is not None and role_upper not in (Roles.HR, Roles.ADMIN) and owner_id != requesting_user_id:
+            raise HTTPException(status_code=403, detail="Access denied: Not authorized to view this test report")
 
         ass_res = supabase_admin.table("assessments").select("*, questions:questions(*), answers:answers(*)").eq("applicationId", application_id).order("id", desc=True).limit(1).execute()
         assessment = ass_res.data[0] if ass_res.data else None
@@ -576,8 +609,7 @@ class AssessmentService:
         job = application.get("job", {})
 
         score_val = application.get("score") if application.get("score") is not None else marks_obtained
-        is_pass = score_val >= 50
-        pass_fail_status = "QUALIFIED" if is_pass else "DISQUALIFIED"
+        pass_fail_status = "QUALIFIED" if score_val >= 70 else ("REVIEW" if score_val >= 50 else "DISQUALIFIED")
         test_date = (assessment.get("startTime") or assessment.get("createdAt") or application.get("createdAt") or datetime.now().isoformat()) if assessment else (application.get("createdAt") or datetime.now().isoformat())
 
         time_taken_str = "15 mins"
@@ -697,10 +729,11 @@ class AssessmentService:
             if min_score and score < float(min_score):
                 continue
             if pass_fail_filter:
-                is_pass = score >= 50
-                if pass_fail_filter == "PASS" and not is_pass:
+                if pass_fail_filter == "PASS" and score < 70:
                     continue
-                if pass_fail_filter == "FAIL" and is_pass:
+                if pass_fail_filter == "REVIEW" and not (50 <= score < 70):
+                    continue
+                if pass_fail_filter == "FAIL" and score >= 50:
                     continue
 
             filtered.append(app)

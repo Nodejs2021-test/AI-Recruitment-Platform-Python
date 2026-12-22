@@ -21,11 +21,7 @@ def is_answer_correct(selected: str, correct: str) -> bool:
         return False
     s = normalize_answer_string(selected)
     c = normalize_answer_string(correct)
-    if s == c:
-        return True
-    if s and c and (s.startswith(c) or c.startswith(s)):
-        return True
-    return False
+    return s == c
 
 async def evaluate_assessment(
     skills_with_ratings: List[Dict[str, Any]],

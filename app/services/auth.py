@@ -203,7 +203,7 @@ class AuthService:
                 continue
 
             skill_res = supabase_admin.table("skills").select("*").eq("name", skill_name).maybe_single().execute()
-            skill_data = skill_res.data
+            skill_data = skill_res.data if skill_res else None
             if not skill_data:
                 ins = supabase_admin.table("skills").insert({"name": skill_name}).execute()
                 skill_data = ins.data[0] if ins.data else None
@@ -285,7 +285,7 @@ class AuthService:
     @staticmethod
     async def process_forgot_password(email: str, ip: Optional[str] = None) -> bool:
         user_res = supabase_admin.table("users").select("id").eq("email", email).maybe_single().execute()
-        user = user_res.data
+        user = user_res.data if user_res else None
         if not user:
             return True
 

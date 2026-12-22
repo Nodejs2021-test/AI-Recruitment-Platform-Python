@@ -27,7 +27,7 @@ def ensure_resumes_bucket_exists():
             supabase_admin.storage.create_bucket(
                 'resumes',
                 options={
-                    'public': True,
+                    'public': False,
                     'file_size_limit': 10485760, # 10MB
                     'allowed_mime_types': [
                         'application/pdf',

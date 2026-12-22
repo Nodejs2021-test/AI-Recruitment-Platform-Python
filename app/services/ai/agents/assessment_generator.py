@@ -18,8 +18,8 @@ async def generate_single_question(
     previous_questions = previous_questions or []
     
     skill_info = next((s for s in skills_with_ratings if s.get("skill", "").lower() == target_skill.lower()), {"skill": target_skill, "rating": 4})
-    rating = skill_info.get("rating", 4)
-    difficulty = "Easy" if rating <= 2 else ("Medium" if rating <= 4 else "Hard")
+    rating = skill_info.get("rating", 6)
+    difficulty = "Easy" if rating <= 4 else ("Medium" if rating <= 8 else "Hard")
     is_logical = question_index in (3, 7)
 
     prev_context = ""

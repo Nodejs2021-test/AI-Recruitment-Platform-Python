@@ -163,10 +163,10 @@ class JobService:
         # Check candidate Premium membership for personalized skill matching
         if user and user.get("role") == Roles.CANDIDATE:
             cand_res = supabase_admin.table("candidates").select("*").eq("userId", user["id"]).maybe_single().execute()
-            candidate = cand_res.data
+            candidate = cand_res.data if cand_res else None
             if candidate and candidate.get("membershipType") == "Premium":
                 resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single().execute()
-                resume = resume_res.data
+                resume = resume_res.data if resume_res else None
                 if resume:
                     resume_obj = {}
                     try:
@@ -203,10 +203,10 @@ class JobService:
         match_percentage = None
         if user and user.get("role") == Roles.CANDIDATE:
             cand_res = supabase_admin.table("candidates").select("*").eq("userId", user["id"]).maybe_single().execute()
-            candidate = cand_res.data
+            candidate = cand_res.data if cand_res else None
             if candidate and candidate.get("membershipType") == "Premium":
                 resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single().execute()
-                resume = resume_res.data
+                resume = resume_res.data if resume_res else None
                 if resume:
                     resume_obj = {}
                     try:

@@ -18,7 +18,7 @@ class InterviewService:
     @staticmethod
     async def submit_candidate_slots(slots: List[Any], user_id: int, ip: Optional[str] = None) -> List[dict]:
         cand_res = supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single().execute()
-        candidate = cand_res.data
+        candidate = cand_res.data if cand_res else None
         if not candidate:
             c_ins = supabase_admin.table("candidates").insert({"userId": user_id}).execute()
             candidate = c_ins.data[0] if c_ins.data else None
@@ -52,7 +52,7 @@ class InterviewService:
     @staticmethod
     async def get_candidate_slots(user_id: int) -> List[dict]:
         cand_res = supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single().execute()
-        candidate = cand_res.data
+        candidate = cand_res.data if cand_res else None
         if not candidate:
             return []
         res = supabase_admin.table("interview_slots").select("*").eq("candidateId", candidate["id"]).execute()
@@ -307,7 +307,22 @@ class InterviewService:
         return res.data or []
 
     @staticmethod
-    async def get_interview_session(application_id: int, greeting: Optional[str] = None, start_session: Optional[str] = None) -> dict:
+    def _verify_application_owner(application_id: int, user_id: Optional[int]):
+        if user_id is None:
+            return
+        res = supabase_admin.table("applications").select(
+            "id, candidate:candidates(userId)"
+        ).eq("id", application_id).single().execute()
+        app = res.data
+        if not app:
+            raise HTTPException(status_code=404, detail="Application not found")
+        owner_id = (app.get("candidate") or {}).get("userId")
+        if owner_id != user_id:
+            raise HTTPException(status_code=403, detail="Access denied: Not your application")
+
+    @staticmethod
+    async def get_interview_session(application_id: int, greeting: Optional[str] = None, start_session: Optional[str] = None, user_id: Optional[int] = None) -> dict:
+        InterviewService._verify_application_owner(application_id, user_id)
         await InterviewService.auto_update_past_interviews()
 
         app_res = supabase_admin.table("applications").select("""
@@ -320,7 +335,7 @@ class InterviewService:
             raise HTTPException(status_code=404, detail="Application not found")
 
         int_res = supabase_admin.table("interviews").select("*").eq("applicationId", application_id).order("id", desc=True).limit(1).maybe_single().execute()
-        interview = int_res.data
+        interview = int_res.data if int_res else None
         if not interview:
             raise HTTPException(status_code=404, detail="No scheduled interview found for this application")
 
@@ -407,7 +422,8 @@ class InterviewService:
         }
 
     @staticmethod
-    async def generate_next_question(application_id: int, answers: List[Any], time_greeting: Optional[str] = "Hello") -> dict:
+    async def generate_next_question(application_id: int, answers: List[Any], time_greeting: Optional[str] = "Hello", user_id: Optional[int] = None) -> dict:
+        InterviewService._verify_application_owner(application_id, user_id)
         app_res = supabase_admin.table("applications").select("""
             *,
             candidate:candidates(*, resumes(*), skillRatings:skill_ratings(*, skill:skills(*))),
@@ -418,7 +434,7 @@ class InterviewService:
             raise HTTPException(status_code=404, detail="Application not found")
 
         int_res = supabase_admin.table("interviews").select("*").eq("applicationId", application_id).in_("status", [InterviewStatus.SCHEDULED, InterviewStatus.IN_PROGRESS]).order("id", desc=True).limit(1).maybe_single().execute()
-        interview = int_res.data
+        interview = int_res.data if int_res else None
         if not interview:
             raise HTTPException(status_code=404, detail="No active scheduled interview found")
 
@@ -475,9 +491,10 @@ class InterviewService:
         }
 
     @staticmethod
-    async def submit_interview_answers(application_id: int, answers: List[Any]) -> dict:
+    async def submit_interview_answers(application_id: int, answers: List[Any], user_id: Optional[int] = None) -> dict:
+        InterviewService._verify_application_owner(application_id, user_id)
         int_res = supabase_admin.table("interviews").select("*").eq("applicationId", application_id).in_("status", [InterviewStatus.SCHEDULED, InterviewStatus.IN_PROGRESS]).order("id", desc=True).limit(1).maybe_single().execute()
-        interview = int_res.data
+        interview = int_res.data if int_res else None
         if not interview:
             raise HTTPException(status_code=404, detail="No active interview found")
 
@@ -497,7 +514,8 @@ class InterviewService:
         return {"message": "Answers submitted successfully"}
 
     @staticmethod
-    async def evaluate_interview(application_id: int, ip: Optional[str], hr_user_id: int) -> dict:
+    async def evaluate_interview(application_id: int, ip: Optional[str], hr_user_id: int, user_id: Optional[int] = None) -> dict:
+        InterviewService._verify_application_owner(application_id, user_id)
         app_res = supabase_admin.table("applications").select("""
             *,
             candidate:candidates(*, resumes(*), skillRatings:skill_ratings(*, skill:skills(*))),
@@ -508,7 +526,7 @@ class InterviewService:
             raise HTTPException(status_code=404, detail="Application not found")
 
         int_res = supabase_admin.table("interviews").select("*").eq("applicationId", application_id).eq("status", InterviewStatus.COMPLETED).order("id", desc=True).limit(1).maybe_single().execute()
-        interview = int_res.data
+        interview = int_res.data if int_res else None
         if not interview:
             raise HTTPException(status_code=404, detail="Completed interview record not found")
 

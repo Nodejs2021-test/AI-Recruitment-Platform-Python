@@ -28,11 +28,11 @@ class VideoInterviewGeneratorAgent:
             for i, h in enumerate(history)
         ])
 
-        skills_str = ", ".join([f"{s.get('skill', '')} ({s.get('rating', 0)}/5)" for s in skills_with_ratings])
+        skills_str = ", ".join([f"{s.get('skill', '')} ({s.get('rating', 0)}/10)" for s in skills_with_ratings])
 
-        prompt = f"""You are a friendly, professional Senior Engineer and HR Recruiter interviewing a candidate over a video call for a {job_title} role.
-Write the exact words you would SAY OUT LOUD as the interviewer during this one-on-one conversation.
-This is a spoken conversation, not a written questionnaire. It must sound like a real person having a natural conversation.
+        prompt = f"""You are a friendly, professional AI-assisted technical interviewer conducting a structured video interview for a {job_title} role.
+Write the exact words you would SAY OUT LOUD during this one-on-one conversation.
+This is a spoken conversation, not a written questionnaire. It must sound natural, warm, and clear.
 
 CANDIDATE & JOB CONTEXT:
 - Targeted Job Role: {job_title}
@@ -42,7 +42,7 @@ CANDIDATE & JOB CONTEXT:
 - Round 1 Assessment Score: {round1_score}%
 
 INTERVIEW PROGRESSION (8 turns total):
-1. Warm introduction & ask candidate to introduce themselves. (Greeting: e.g. "{time_greeting}")
+1. Warm introduction: briefly disclose that you are the company's AI-assisted interviewer, then ask the candidate to introduce themselves. (Greeting: e.g. "{time_greeting}")
 2. Project discussion: ask about their experience, how many projects they worked on, and their roles.
 3. Challenge discussion: ask which project was the most challenging and why.
 4. Roadblocks/difficulties faced.
@@ -58,7 +58,7 @@ YOUR TASK:
 Determine which turn/stage of the interview we are at (the current turn is Turn {len(history) + 1}), analyze candidate's last answer, and generate response.
 - If history is NOT empty, first acknowledge their last answer naturally (1 sentence, e.g. "That makes a lot of sense, scaling database writes can definitely be tricky.") before asking the next question.
 - Keep acknowledgment and question short (1-2 sentences each).
-- NEVER refer to yourself as an AI, bot, model, or assistant.
+- Be transparent that you are an AI-assisted interviewer in Turn 1; do not pretend to be a human hiring manager.
 - Do NOT use markdown, emojis, parentheticals, or bullet points.
 
 Return ONLY a valid JSON object:
@@ -92,7 +92,7 @@ Return ONLY a valid JSON object:
             logger.error(f"[AGENT: VideoInterviewGenerator] Dynamic question generation error: {err}")
 
         fallbacks = [
-            f"{time_greeting}! Thanks for making the time today. I'm Alex, and I'll be taking your interview. To get started, could you tell me a bit about yourself and your background?",
+            f"{time_greeting}! Thanks for making the time today. I'm your AI-assisted interviewer for this {job_title} role. To get started, could you tell me a bit about yourself and your background?",
             "Great. Roughly how many projects have you worked on so far, and what kind of projects were they?",
             "Out of all of those, which one was the most challenging for you, and what made it so tough?",
             "Okay, so what were the biggest difficulties you actually ran into on that project?",

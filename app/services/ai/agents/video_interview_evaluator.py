@@ -65,12 +65,13 @@ Return ONLY a valid JSON object with the exact structure:
             logger.error(f"[AGENT: VideoInterviewEvaluator] Evaluation failed: {err}")
 
         return {
-            "technicalKnowledge": "7/10: Good baseline technical understanding demonstrated.",
-            "communicationSkills": "7/10: Articulate and engaged.",
-            "confidenceLevel": "8/10: Confident presentation.",
-            "problemSolvingAbility": "7/10: Structured approach to challenges.",
-            "overallPerformance": "Candidate performed well across technical and behavioral discussions.",
-            "strengths": ["Clear communication", "Practical project experience"],
-            "areasForImprovement": ["Could provide deeper architectural details"],
-            "recommendation": "Recommended" if round1_score >= 60 else "Not Recommended"
+            "evaluationStatus": "PENDING_RETRY",
+            "technicalKnowledge": "Pending manual review — automated AI evaluation was unavailable.",
+            "communicationSkills": "Pending manual review — automated AI evaluation was unavailable.",
+            "confidenceLevel": "Pending manual review — automated AI evaluation was unavailable.",
+            "problemSolvingAbility": "Pending manual review — automated AI evaluation was unavailable.",
+            "overallPerformance": "Automated AI evaluation failed to complete. Please review the candidate's transcript manually or retry evaluation.",
+            "strengths": [],
+            "areasForImprovement": [],
+            "recommendation": "Needs Manual Review"
         }

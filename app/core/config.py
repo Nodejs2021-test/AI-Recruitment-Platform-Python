@@ -7,13 +7,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 class Settings(BaseSettings):
     PORT: int = 8000
-    JWT_SECRET: str = "super_secret_jwt_sign_key_987654321"
-    JWT_REFRESH_SECRET: str = "super_secret_refresh_token_key_123456789"
-    SMTP_HOST: str = "10.10.0.44"
-    SMTP_PORT: int = 25
-    SMTP_USER: str = "DEMOSMTP"
-    SMTP_PASS: str = "D#m0$mtp"
-    SMTP_FROM: str = "nileshdeviting@gmail.com"
+    JWT_SECRET: str = ""
+    JWT_REFRESH_SECRET: str = ""
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASS: str = ""
+    SMTP_FROM: str = ""
     ENVIRONMENT: str = "development"
     ASSESSMENT_DURATION_MINUTES: int = 15
     HR_EMAIL: str = "hr@recruitment.local"

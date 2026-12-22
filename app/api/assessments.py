@@ -25,7 +25,10 @@ async def get_assessment_questions(
     assessmentId: int,
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
-    questions = await AssessmentService.get_assessment_questions(assessment_id=assessmentId)
+    questions = await AssessmentService.get_assessment_questions(
+        assessment_id=assessmentId,
+        user_id=current_user["id"]
+    )
     return {"questions": questions}
 
 @router.post("/save-answer", status_code=status.HTTP_200_OK)
@@ -36,7 +39,8 @@ async def save_answer(
     await AssessmentService.save_assessment_answer(
         assessment_id=payload.assessmentId,
         question_id=payload.questionId,
-        selected_option=payload.selectedOption
+        selected_option=payload.selectedOption,
+        user_id=current_user["id"]
     )
     return {"success": True, "message": "Answer saved"}
 
@@ -50,7 +54,8 @@ async def submit_assessment(
     return await AssessmentService.submit_and_grade_assessment(
         assessment_id=payload.assessmentId,
         hr_user_id=current_user["id"],
-        ip=ip
+        ip=ip,
+        user_id=current_user["id"]
     )
 
 @router.get("/candidate/tests", status_code=status.HTTP_200_OK)
@@ -65,7 +70,8 @@ async def get_test_report(
 ):
     return await AssessmentService.get_test_report(
         application_id=applicationId,
-        requesting_user_id=current_user["id"]
+        requesting_user_id=current_user["id"],
+        requesting_user_role=current_user.get("role")
     )
 
 @router.get("/admin/tests", status_code=status.HTTP_200_OK)
