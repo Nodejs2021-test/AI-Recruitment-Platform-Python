@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 
 class ApplyJobInput(BaseModel):
     jobId: int = Field(..., gt=0)
@@ -17,7 +17,11 @@ class UpdateProfileInput(BaseModel):
     phoneNumber: str = Field(..., pattern=r'^\d{10}$')
 
 class UpdateStatusInput(BaseModel):
-    status: str
+    status: Literal[
+        "APPLIED", "ASSESSMENT_PENDING", "ASSESSMENT_QUALIFIED",
+        "SHORTLISTED", "INTERVIEW_SCHEDULED", "INTERVIEW_COMPLETED",
+        "SELECTED", "REJECTED", "HR_REVIEW"
+    ]
     notes: Optional[str] = None
 
 class AddNoteInput(BaseModel):

@@ -6,7 +6,7 @@ class StartAssessmentInput(BaseModel):
 class SaveAnswerInput(BaseModel):
     assessmentId: int = Field(..., gt=0)
     questionId: int = Field(..., gt=0)
-    selectedOption: str
+    selectedOption: str = Field(..., min_length=1, max_length=10000)
 
 class SubmitAssessmentInput(BaseModel):
     assessmentId: int = Field(..., gt=0)

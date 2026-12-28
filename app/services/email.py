@@ -157,8 +157,9 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
-    def send_interview_scheduled_email(candidate_name: str, recipient_email: str, job_title: str, date: str, time_slot: str, interviewer: str, meeting_link: str) -> bool:
+    def send_interview_scheduled_email(candidate_name: str, recipient_email: str, job_title: str, date: str, time_slot: str, interviewer: str, meeting_link: str, time_zone: str = "") -> bool:
         subject = "Interview Scheduled - Congratulations!"
+        time_zone_label = f" ({time_zone})" if time_zone else ""
         html = f"""
         <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 8px;">
           <h2 style="color: #4f46e5;">Interview Scheduled</h2>
@@ -166,11 +167,80 @@ class EmailService:
           <p>Your interview for the <strong>{job_title}</strong> position has been scheduled:</p>
           <table style="width: 100%; margin: 20px 0; border-collapse: collapse;">
             <tr><td style="padding: 8px 0; font-weight: bold; width: 120px;">Date:</td><td>{date}</td></tr>
-            <tr><td style="padding: 8px 0; font-weight: bold;">Time Slot:</td><td>{time_slot}</td></tr>
+            <tr><td style="padding: 8px 0; font-weight: bold;">Time Slot:</td><td>{time_slot}{time_zone_label}</td></tr>
             <tr><td style="padding: 8px 0; font-weight: bold;">Interviewer:</td><td>{interviewer}</td></tr>
             <tr><td style="padding: 8px 0; font-weight: bold;">Meeting Link:</td><td><a href="{meeting_link}" style="color: #4f46e5;">Join Meeting</a></td></tr>
           </table>
           <p>Best regards,<br/>Recruitment Team</p>
+        </div>
+        """
+        return EmailService._send_mail(recipient_email, subject, html)
+
+    @staticmethod
+    def send_interview_approval_request_email(
+        interviewer_email: str,
+        interviewer_name: str,
+        candidate_name: str,
+        job_title: str,
+        date: str,
+        time_slot: str,
+        time_zone: str,
+        meeting_link: str,
+        frontend_url: str,
+        availability_note: str = "",
+    ) -> bool:
+        is_alternative_request = bool(availability_note)
+        subject_prefix = "Alternative time requested" if is_alternative_request else "Interview approval requested"
+        subject = f"{subject_prefix}: {candidate_name} - {job_title}"
+        dashboard_link = f"{frontend_url.rstrip('/')}/hr-dashboard"
+        html = f"""
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
+          <h2 style="color: #0f172a;">{subject_prefix}</h2>
+          <p>Hello {interviewer_name},</p>
+          <p>{availability_note or "Please review this interview request in your HR workspace."}</p>
+          <table style="width: 100%; margin: 20px 0; border-collapse: collapse;">
+            <tr><td style="padding: 8px 0; font-weight: bold; width: 140px;">Candidate:</td><td>{candidate_name}</td></tr>
+            <tr><td style="padding: 8px 0; font-weight: bold;">Position:</td><td>{job_title}</td></tr>
+            <tr><td style="padding: 8px 0; font-weight: bold;">Date:</td><td>{date}</td></tr>
+            <tr><td style="padding: 8px 0; font-weight: bold;">Time:</td><td>{time_slot} ({time_zone})</td></tr>
+          </table>
+          <p><a href="{meeting_link}">Meeting details</a></p>
+          <p><a href="{dashboard_link}" style="display:inline-block;padding:10px 16px;background:#1d4ed8;color:#fff;text-decoration:none;border-radius:6px;">Review request</a></p>
+          <p style="color:#64748b;font-size:12px;">Sign in with this email address to review the request or suggest another candidate-submitted time.</p>
+        </div>
+        """
+        return EmailService._send_mail(interviewer_email, subject, html)
+
+    @staticmethod
+    def send_interview_request_update_email(
+        recipient_email: str,
+        candidate_name: str,
+        status: str,
+        notes: str,
+        frontend_url: str,
+    ) -> bool:
+        subject = f"Interview request {status.lower().replace('_', ' ')}: {candidate_name}"
+        dashboard_link = f"{frontend_url.rstrip('/')}/hr-dashboard"
+        detail = f"<p>Interviewer notes: {notes}</p>" if notes else ""
+        html = f"""
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
+          <h2 style="color: #0f172a;">Interview request update</h2>
+          <p>The request for <strong>{candidate_name}</strong> is now <strong>{status.replace('_', ' ').title()}</strong>.</p>
+          {detail}
+          <p><a href="{dashboard_link}">Open the recruiting workspace</a></p>
+        </div>
+        """
+        return EmailService._send_mail(recipient_email, subject, html)
+
+    @staticmethod
+    def send_interview_cancellation_email(recipient_email: str, candidate_name: str, job_title: str, date: str, time_slot: str) -> bool:
+        subject = f"Interview cancelled: {candidate_name} - {job_title}"
+        html = f"""
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
+          <h2 style="color: #0f172a;">Interview cancelled</h2>
+          <p>The interview for <strong>{candidate_name}</strong> for <strong>{job_title}</strong> has been cancelled.</p>
+          <p>{date} · {time_slot}</p>
+          <p>Please contact the recruiting team if you have questions.</p>
         </div>
         """
         return EmailService._send_mail(recipient_email, subject, html)
@@ -225,9 +295,10 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
-    def send_interview_reminder_email(candidate_name: str, recipient_email: str, job_title: str, date: str, time_slot: str, interview_mode: str, meeting_link_or_venue: str, additional_instructions: str = "", custom_message: str = "") -> bool:
+    def send_interview_reminder_email(candidate_name: str, recipient_email: str, job_title: str, date: str, time_slot: str, interview_mode: str, meeting_link_or_venue: str, additional_instructions: str = "", custom_message: str = "", time_zone: str = "") -> bool:
         subject = f"Interview Reminder - {job_title}"
         venue_label = "Meeting Link" if interview_mode == "Online" else "Venue Location"
+        time_zone_label = f" ({time_zone})" if time_zone else ""
         instructions_section = f"<p><strong>Instructions:</strong> {additional_instructions}</p>" if additional_instructions else ""
         custom_msg_section = f"<p style='background: #f3f4f6; padding: 12px; border-radius: 4px;'>{custom_message}</p>" if custom_message else ""
 
@@ -239,7 +310,7 @@ class EmailService:
           {custom_msg_section}
           <table style="width: 100%; margin: 20px 0; border-collapse: collapse;">
             <tr><td style="padding: 8px 0; font-weight: bold; width: 120px;">Date:</td><td>{date}</td></tr>
-            <tr><td style="padding: 8px 0; font-weight: bold;">Time Slot:</td><td>{time_slot}</td></tr>
+            <tr><td style="padding: 8px 0; font-weight: bold;">Time Slot:</td><td>{time_slot}{time_zone_label}</td></tr>
             <tr><td style="padding: 8px 0; font-weight: bold;">Mode:</td><td>{interview_mode}</td></tr>
             <tr><td style="padding: 8px 0; font-weight: bold;">{venue_label}:</td><td>{meeting_link_or_venue}</td></tr>
           </table>

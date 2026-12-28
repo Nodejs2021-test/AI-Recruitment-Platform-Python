@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response, HTTPException, status
 from fastapi.responses import JSONResponse
@@ -16,6 +16,7 @@ from app.api.jobs import router as jobs_router
 from app.api.candidates import router as candidates_router
 from app.api.assessments import router as assessments_router
 from app.api.interviews import router as interviews_router
+from app.api.agents import router as agents_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - [%(levelname)s] - %(name)s - %(message)s")
 logger = logging.getLogger("app")
@@ -67,12 +68,14 @@ async def security_middleware(request: Request, call_next):
             content={"error": "Too many requests, please try again later."}
         )
 
-    # Double submission prevention on mutating calls
+    # Double-submission protection for idempotent mutating operations.
     if request.method in ("POST", "PUT", "DELETE") and not request.url.path.endswith("/next-question"):
         req_key = f"{ip}:{request.method}:{request.url.path}"
-        # Small cooldown check
-        # We don't block normal uploads or rapid answers
-        pass
+        if check_and_set_duplicate(req_key, cooldown_seconds=1.0):
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"error": "The request was submitted too recently. Please wait and try again."}
+            )
 
     response: Response = await call_next(request)
 
@@ -94,13 +97,14 @@ app.include_router(jobs_router)
 app.include_router(candidates_router)
 app.include_router(assessments_router)
 app.include_router(interviews_router)
+app.include_router(agents_router)
 
 # 5. Health Check
 @app.get("/health", status_code=status.HTTP_200_OK)
 async def health():
     return {
         "status": "ok",
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "runtime": "Python FastAPI",
         "database": "Supabase PostgreSQL"
     }

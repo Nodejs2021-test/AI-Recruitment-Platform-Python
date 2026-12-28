@@ -17,8 +17,15 @@ async def register(
     membershipType: str = Form("Non-Premium"),
     resume: UploadFile = File(...)
 ):
+    if len(file_bytes := await resume.read()) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Resume exceeds the 10 MB upload limit")
+    if resume.content_type not in (
+        "application/pdf",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ):
+        raise HTTPException(status_code=400, detail="Resume must be a PDF, DOC, or DOCX file")
     ip = get_client_ip(request)
-    file_bytes = await resume.read()
     return await AuthService.register_user(
         full_name=fullName,
         email=email,

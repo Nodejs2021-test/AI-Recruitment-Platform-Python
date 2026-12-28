@@ -31,7 +31,10 @@ python -m pip install -r requirements.txt
 ### 2. Environment Variables
 The `.env` file is already configured with your project's Supabase, Gemini, and SMTP credentials.
 
-### 3. Start the Server
+### 3. Supabase Schema
+For a new database, apply the root `supabase_schema.sql` before starting the API. For an existing database, apply `migrations/phase1_schema_sync.sql` from the repository root in the Supabase SQL Editor before deploying the interview approval workflow. This migration adds timezone-aware interview fields and the database uniqueness indexes used to prevent double bookings.
+
+### 4. Start the Server
 ```bash
 python run.py
 ```

@@ -2,7 +2,8 @@ from fastapi import APIRouter, Depends, Request, Query, status
 from typing import Optional
 from app.models.interviews import (
     SubmitSlotsInput, BookInterviewInput, SendReminderInput,
-    NextQuestionInput, SubmitSessionInput, FinalDecisionInput
+    NextQuestionInput, SubmitSessionInput, FinalDecisionInput,
+    InterviewDecisionInput, AlternativeInterviewSlotInput
 )
 from app.services.interviews import InterviewService
 from app.core.constants import Roles
@@ -106,19 +107,88 @@ async def book_interview(
         application_id=payload.applicationId,
         slot_id=payload.slotId,
         interviewer_name=payload.interviewerName,
+        interviewer_email=payload.interviewerEmail,
         meeting_link=payload.meetingLink,
         hr_user_id=current_user["id"],
         hr_user_email=current_user["email"],
         ip=ip
     )
     return {
-        "message": "Interview scheduled successfully",
+        "message": "Interview request submitted for approval",
         "interview": interview
     }
 
 @router.get("/scheduled", status_code=status.HTTP_200_OK)
 async def get_scheduled(current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR]))):
     return await InterviewService.get_scheduled_interviews()
+
+@router.post("/{id}/approval")
+async def respond_to_interview_request(
+    id: int,
+    request: Request,
+    payload: InterviewDecisionInput,
+    current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR])),
+):
+    return await InterviewService.respond_to_interview_request(
+        interview_id=id,
+        decision=payload.decision,
+        notes=payload.notes,
+        user=current_user,
+        ip=get_client_ip(request),
+    )
+
+@router.post("/{id}/alternative")
+async def suggest_alternative_slot(
+    id: int,
+    request: Request,
+    payload: AlternativeInterviewSlotInput,
+    current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR])),
+):
+    return await InterviewService.suggest_alternative_slot(
+        interview_id=id,
+        date=payload.date,
+        time_slot=payload.timeSlot,
+        time_zone=payload.timeZone,
+        notes=payload.notes,
+        user=current_user,
+        ip=get_client_ip(request),
+    )
+
+@router.post("/{id}/accept-alternative")
+async def accept_alternative_slot(
+    id: int,
+    request: Request,
+    current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR])),
+):
+    return await InterviewService.accept_alternative_slot(
+        interview_id=id,
+        user=current_user,
+        ip=get_client_ip(request),
+    )
+
+@router.post("/{id}/confirm")
+async def confirm_interview(
+    id: int,
+    request: Request,
+    current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR])),
+):
+    return await InterviewService.confirm_accepted_interview(
+        interview_id=id,
+        user=current_user,
+        ip=get_client_ip(request),
+    )
+
+@router.post("/{id}/cancel")
+async def cancel_interview(
+    id: int,
+    request: Request,
+    current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR])),
+):
+    return await InterviewService.cancel_interview(
+        interview_id=id,
+        user=current_user,
+        ip=get_client_ip(request),
+    )
 
 @router.post("/{id}/reminder", status_code=status.HTTP_200_OK)
 async def send_reminder(
