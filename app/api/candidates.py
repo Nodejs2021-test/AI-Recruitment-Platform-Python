@@ -5,6 +5,7 @@ from app.models.candidates import (
     UpdateStatusInput, AddNoteInput, OptimizeResumeInput
 )
 from app.services.candidates import CandidateService
+from app.services.resume_files import MAX_RESUME_SIZE_BYTES
 from app.core.constants import Roles
 from app.core.security import require_role, get_client_ip
 
@@ -32,7 +33,7 @@ async def update_cv(
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
     ip = get_client_ip(request)
-    file_bytes = await resume.read()
+    file_bytes = await resume.read(MAX_RESUME_SIZE_BYTES + 1)
     return await CandidateService.update_candidate_cv(
         file_bytes=file_bytes,
         file_name=resume.filename or "resume.pdf",
@@ -117,7 +118,7 @@ async def match_resume(
     resume: Optional[UploadFile] = File(None),
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
-    file_bytes = await resume.read() if resume else None
+    file_bytes = await resume.read(MAX_RESUME_SIZE_BYTES + 1) if resume else None
     file_name = resume.filename if resume else None
     return await CandidateService.match_resume(
         file_bytes=file_bytes,

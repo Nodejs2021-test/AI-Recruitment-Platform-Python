@@ -38,8 +38,8 @@ async def get_current_user(credentials: Optional[HTTPAuthorizationCredentials] =
                 detail="Forbidden: Invalid or expired token"
             )
 
-        res = supabase_admin.table("users").select("id, email, fullName, phoneNumber, roles(name)").eq("email", user.email).single().execute()
-        user_profile = res.data
+        res = supabase_admin.table("users").select("id, email, fullName, phoneNumber, roles(name)").eq("email", user.email).maybe_single().execute()
+        user_profile = res.data if res else None
 
         if not user_profile:
             raise HTTPException(
@@ -80,8 +80,8 @@ async def get_optional_user(credentials: Optional[HTTPAuthorizationCredentials] 
         if not user or not user.email:
             return None
 
-        res = supabase_admin.table("users").select("id, email, fullName, phoneNumber, roles(name)").eq("email", user.email).single().execute()
-        user_profile = res.data
+        res = supabase_admin.table("users").select("id, email, fullName, phoneNumber, roles(name)").eq("email", user.email).maybe_single().execute()
+        user_profile = res.data if res else None
         if not user_profile:
             return None
 

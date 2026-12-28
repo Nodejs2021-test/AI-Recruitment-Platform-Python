@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, HTTPExc
 from typing import Optional
 from app.models.auth import LoginInput, RefreshTokenInput, ForgotPasswordInput, ChangePasswordInput
 from app.services.auth import AuthService
+from app.services.resume_files import MAX_RESUME_SIZE_BYTES, validate_resume_upload
 from app.services.audit import AuditService
 from app.core.security import get_current_user, get_client_ip
 
@@ -17,14 +18,8 @@ async def register(
     membershipType: str = Form("Non-Premium"),
     resume: UploadFile = File(...)
 ):
-    if len(file_bytes := await resume.read()) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Resume exceeds the 10 MB upload limit")
-    if resume.content_type not in (
-        "application/pdf",
-        "application/msword",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ):
-        raise HTTPException(status_code=400, detail="Resume must be a PDF, DOC, or DOCX file")
+    file_bytes = await resume.read(MAX_RESUME_SIZE_BYTES + 1)
+    validate_resume_upload(file_bytes, resume.filename)
     ip = get_client_ip(request)
     return await AuthService.register_user(
         full_name=fullName,

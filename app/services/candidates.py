@@ -3,7 +3,7 @@ import json
 import time
 import asyncio
 import logging
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Any
 from fastapi import HTTPException
 from app.core.config import settings
 from app.core.constants import ApplicationStatus
@@ -11,10 +11,31 @@ from app.core.supabase import supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
 from app.services.ai import AIService
+from app.services.resume_files import (
+    read_stored_resume,
+    remove_stored_resume,
+    resume_access,
+    resume_storage_key,
+    store_resume,
+    validate_resume_upload,
+)
 
 logger = logging.getLogger("candidate_service")
 
+
 class CandidateService:
+    @staticmethod
+    def _annotate_resume_availability(resumes: list[dict]) -> bool:
+        available_resume_found = False
+        for resume in resumes:
+            if available_resume_found:
+                resume["available"] = False
+                resume["downloadUrl"] = None
+                continue
+            resume["available"], resume["downloadUrl"] = resume_access(resume)
+            available_resume_found = resume["available"]
+        return available_resume_found
+
     @staticmethod
     async def apply_for_job(job_id: int, user_id: int, ip: Optional[str] = None) -> dict:
         cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
@@ -30,23 +51,64 @@ class CandidateService:
         if existing_app_res and existing_app_res.data:
             raise HTTPException(status_code=400, detail="You have already applied for this job")
 
-        job_res = supabase_admin.table("jobs").select("*").eq("id", job_id).single().execute()
-        job = job_res.data
+        job_res = supabase_admin.table("jobs").select("*").eq("id", job_id).maybe_single().execute()
+        job = job_res.data if job_res else None
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
 
-        resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single().execute()
-        resume = resume_res.data if resume_res else None
-        if not resume:
-            raise HTTPException(status_code=400, detail="No stored CV found. Please upload a CV first during registration or on your profile.")
+        resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).execute()
+        resumes = resume_res.data or []
+        resume = None
+        temp_path = ""
+        uploads_dir = os.path.join(os.getcwd(), "uploads")
+        os.makedirs(uploads_dir, exist_ok=True)
+        for stored_resume in resumes:
+            try:
+                file_bytes = read_stored_resume(stored_resume)
+                extension = os.path.splitext(stored_resume.get("fileName") or "")[1].lower()
+                temp_path = os.path.join(
+                    uploads_dir,
+                    f"{candidate['id']}_{time.time_ns()}_apply{extension}",
+                )
+                with open(temp_path, "wb") as resume_file:
+                    resume_file.write(file_bytes)
+                resume = stored_resume
+                break
+            except HTTPException as err:
+                if err.status_code != 409:
+                    raise
+                logger.warning(
+                    "Stored resume %s is unavailable for candidate %s",
+                    stored_resume.get("id"),
+                    candidate["id"],
+                )
 
-        app_res = supabase_admin.table("applications").insert({
-            "candidateId": candidate["id"],
-            "jobId": job_id,
-            "status": ApplicationStatus.APPLIED
-        }).execute()
+        if not resume:
+            raise HTTPException(
+                status_code=409,
+                detail="No available CV was found. Upload a new CV before applying.",
+            )
+
+        try:
+            app_res = supabase_admin.table("applications").insert({
+                "candidateId": candidate["id"],
+                "jobId": job_id,
+                "status": ApplicationStatus.APPLIED
+            }).execute()
+        except Exception:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    logger.exception("Could not remove temporary resume after failed application insert")
+            raise
         application = app_res.data[0] if app_res.data else None
         if not application:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    logger.exception("Could not remove temporary resume after empty application insert")
             raise HTTPException(status_code=500, detail="Failed to create application")
 
         supabase_admin.table("candidate_status_logs").insert({
@@ -56,29 +118,6 @@ class CandidateService:
             "changedById": user_id,
             "notes": "Initial job application submitted."
         }).execute()
-
-        # Retrieve file for background analysis
-        uploads_dir = os.path.join(os.getcwd(), "uploads")
-        os.makedirs(uploads_dir, exist_ok=True)
-        temp_path = ""
-        file_path_str = resume.get("filePath", "")
-
-        try:
-            if not file_path_str.startswith("http"):
-                local_path = os.path.join(uploads_dir, file_path_str)
-                if os.path.exists(local_path):
-                    temp_path = os.path.join(uploads_dir, f"{int(time.time() * 1000)}_temp_{file_path_str}")
-                    with open(local_path, "rb") as rf, open(temp_path, "wb") as wf:
-                        wf.write(rf.read())
-            else:
-                storage_path = file_path_str.split("/")[-1]
-                data_bytes = supabase_admin.storage.from_("resumes").download(storage_path)
-                if data_bytes:
-                    temp_path = os.path.join(uploads_dir, f"{int(time.time() * 1000)}_temp_{storage_path}")
-                    with open(temp_path, "wb") as wf:
-                        wf.write(data_bytes)
-        except Exception as err:
-            logger.warning(f"Could not download resume file for background analysis: {err}")
 
         # Fetch candidate user details for test invitation email
         user_res = supabase_admin.table("users").select("*").eq("id", user_id).single().execute()
@@ -200,26 +239,26 @@ class CandidateService:
 
     @staticmethod
     async def update_candidate_cv(file_bytes: bytes, file_name: str, content_type: str, user_id: int, ip: Optional[str] = None) -> dict:
+        file_name, content_type = validate_resume_upload(file_bytes, file_name)
         cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
         candidate = cand_res.data if cand_res else None
         if not candidate:
             raise HTTPException(status_code=404, detail="Candidate profile not found")
 
-        unique_file_name = f"{int(time.time() * 1000)}_{file_name}"
+        file_path, file_name, content_type = store_resume(file_bytes, file_name, candidate["id"])
         uploads_dir = os.path.join(os.getcwd(), "uploads")
         os.makedirs(uploads_dir, exist_ok=True)
-        local_file_path = os.path.join(uploads_dir, unique_file_name)
-        with open(local_file_path, "wb") as f:
-            f.write(file_bytes)
-
-        file_path = unique_file_name
+        local_file_path = os.path.join(
+            uploads_dir,
+            f"{candidate['id']}_{time.time_ns()}_resume{os.path.splitext(file_name)[1].lower()}",
+        )
         try:
-            supabase_admin.storage.from_("resumes").upload(unique_file_name, file_bytes, {"content-type": content_type})
-            public_url_data = supabase_admin.storage.from_("resumes").get_public_url(unique_file_name)
-            if public_url_data:
-                file_path = public_url_data
-        except Exception as storage_err:
-            logger.warning(f"Storage upload failed, falling back to local: {storage_err}")
+            with open(local_file_path, "wb") as resume_file:
+                resume_file.write(file_bytes)
+        except OSError as err:
+            remove_stored_resume(file_path)
+            logger.exception("Could not create temporary resume for parsing")
+            raise HTTPException(status_code=500, detail="Could not process the uploaded CV.") from err
 
         try:
             ai_result = await AIService.parse_resume(local_file_path, file_name)
@@ -238,13 +277,24 @@ class CandidateService:
                 except Exception:
                     pass
 
-        supabase_admin.table("resumes").insert({
-            "candidateId": candidate["id"],
-            "filePath": file_path,
-            "fileName": file_name,
-            "fileType": content_type,
-            "parsedData": json.dumps(ai_result)
-        }).execute()
+        try:
+            resume_res = supabase_admin.table("resumes").insert({
+                "candidateId": candidate["id"],
+                "filePath": file_path,
+                "fileName": file_name,
+                "fileType": content_type,
+                "parsedData": json.dumps(ai_result)
+            }).execute()
+            if not resume_res.data:
+                raise HTTPException(status_code=500, detail="Could not save resume details.")
+        except Exception:
+            remove_stored_resume(file_path)
+            if os.path.exists(local_file_path):
+                try:
+                    os.remove(local_file_path)
+                except OSError:
+                    logger.exception("Could not remove temporary resume after database insert failure")
+            raise
 
         supabase_admin.table("candidates").update({
             "experienceYears": ai_result.get("experience", 3),
@@ -354,14 +404,29 @@ class CandidateService:
 
     @staticmethod
     async def get_candidate_profile(user_id: int) -> dict:
-        cand_res = supabase_admin.table("candidates").select("""
+        profile_query = """
             *,
             user:users(*),
             resumes:resumes(*),
             skillRatings:skill_ratings(*, skill:skills(*)),
             interviewSlots:interview_slots(*)
-        """).eq("userId", user_id).single().execute()
-        return cand_res.data or {}
+        """
+        cand_res = supabase_admin.table("candidates").select(profile_query).eq("userId", user_id).maybe_single().execute()
+        profile = cand_res.data if cand_res else None
+        if not profile:
+            try:
+                supabase_admin.table("candidates").insert({"userId": user_id}).execute()
+            except Exception:
+                logger.exception("Could not create missing candidate profile for user %s", user_id)
+            cand_res = supabase_admin.table("candidates").select(profile_query).eq("userId", user_id).maybe_single().execute()
+            profile = cand_res.data if cand_res else None
+        if not profile:
+            raise HTTPException(status_code=404, detail="Candidate profile is not available. Please contact support.")
+        resumes = profile.get("resumes") or []
+        resumes.sort(key=lambda resume: resume.get("id", 0), reverse=True)
+        profile["resumes"] = resumes
+        profile["resumeAvailable"] = CandidateService._annotate_resume_availability(resumes)
+        return profile
 
     @staticmethod
     async def update_candidate_profile(user_id: int, supabase_uid: str, full_name: str, phone_number: str, ip: Optional[str] = None) -> dict:
@@ -390,8 +455,8 @@ class CandidateService:
 
     @staticmethod
     async def upgrade_candidate(user_id: int, ip: Optional[str] = None) -> dict:
-        cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).single().execute()
-        candidate = cand_res.data
+        cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
+        candidate = cand_res.data if cand_res else None
         if not candidate:
             raise HTTPException(status_code=404, detail="Candidate profile not found")
 
@@ -416,19 +481,15 @@ class CandidateService:
         resumes = resumes_res.data or []
         for r in resumes:
             fp = r.get("filePath", "")
-            if fp.startswith("http"):
-                sp = fp.split("/")[-1]
-                try:
-                    supabase_admin.storage.from_("resumes").remove([sp])
-                except Exception:
-                    pass
+            if resume_storage_key(fp):
+                remove_stored_resume(fp)
             else:
-                lp = os.path.join(os.getcwd(), "uploads", fp)
+                lp = os.path.join(os.getcwd(), "uploads", os.path.basename(fp))
                 if os.path.exists(lp):
                     try:
                         os.remove(lp)
-                    except Exception:
-                        pass
+                    except OSError:
+                        logger.exception("Could not remove local resume file %s", lp)
 
         # 2. Cascade delete database records
         apps_res = supabase_admin.table("applications").select("id").eq("candidateId", candidate_id).execute()
@@ -558,7 +619,9 @@ class CandidateService:
         should_cleanup = False
 
         if file_bytes and file_name:
-            local_file_path = os.path.join(uploads_dir, f"{int(time.time() * 1000)}_match_{file_name}")
+            file_name, _ = validate_resume_upload(file_bytes, file_name)
+            extension = os.path.splitext(file_name)[1].lower()
+            local_file_path = os.path.join(uploads_dir, f"{user_id}_{time.time_ns()}_match{extension}")
             with open(local_file_path, "wb") as f:
                 f.write(file_bytes)
             should_cleanup = True
@@ -568,27 +631,27 @@ class CandidateService:
             if not candidate:
                 raise HTTPException(status_code=404, detail="Candidate profile not found")
 
-            resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single().execute()
-            resume = resume_res.data if resume_res else None
+            resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).execute()
+            resumes = resume_res.data or []
+            resume = next(
+                (item for item in resumes if resume_access(item)[0]),
+                None,
+            )
             if not resume:
-                raise HTTPException(status_code=400, detail="No stored CV found. Please upload a CV first.")
+                raise HTTPException(
+                    status_code=409,
+                    detail="No available CV was found. Upload a new CV before analyzing.",
+                )
 
-            file_path_str = resume.get("filePath", "")
-            if not file_path_str.startswith("http"):
-                local_path = os.path.join(uploads_dir, file_path_str)
-                if os.path.exists(local_path):
-                    local_file_path = os.path.join(uploads_dir, f"{int(time.time() * 1000)}_temp_match_{file_path_str}")
-                    with open(local_path, "rb") as rf, open(local_file_path, "wb") as wf:
-                        wf.write(rf.read())
-                    should_cleanup = True
-            else:
-                storage_path = file_path_str.split("/")[-1]
-                data_bytes = supabase_admin.storage.from_("resumes").download(storage_path)
-                if data_bytes:
-                    local_file_path = os.path.join(uploads_dir, f"{int(time.time() * 1000)}_temp_match_{storage_path}")
-                    with open(local_file_path, "wb") as wf:
-                        wf.write(data_bytes)
-                    should_cleanup = True
+            data_bytes = read_stored_resume(resume)
+            extension = os.path.splitext(resume.get("fileName") or "")[1].lower()
+            local_file_path = os.path.join(
+                uploads_dir,
+                f"{user_id}_{time.time_ns()}_temp_match{extension}",
+            )
+            with open(local_file_path, "wb") as resume_file:
+                resume_file.write(data_bytes)
+            should_cleanup = True
 
         try:
             return await AIService.analyze_and_match_resume(local_file_path, job_description)
@@ -651,6 +714,11 @@ class CandidateService:
         """).eq("id", application_id).single().execute()
         if not res.data:
             raise HTTPException(status_code=404, detail="Application not found")
+        candidate = res.data.get("candidate")
+        if isinstance(candidate, dict):
+            resumes = candidate.get("resumes") or []
+            resumes.sort(key=lambda resume: resume.get("id", 0), reverse=True)
+        CandidateService._annotate_resume_availability(resumes)
         return res.data
 
     @staticmethod

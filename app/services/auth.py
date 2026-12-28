@@ -11,6 +11,7 @@ from app.core.supabase import supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
 from app.services.ai import AIService
+from app.services.resume_files import remove_stored_resume, store_resume, validate_resume_upload
 
 logger = logging.getLogger("auth_service")
 
@@ -29,6 +30,7 @@ class AuthService:
     ) -> dict:
         if not file_bytes:
             raise HTTPException(status_code=400, detail="CV/Resume is required during registration")
+        file_name, content_type = validate_resume_upload(file_bytes, file_name)
 
         # 1. Check if email already in use
         existing_email = supabase_admin.table("users").select("id").eq("email", email).maybe_single().execute()
@@ -39,6 +41,24 @@ class AuthService:
         existing_phone = supabase_admin.table("users").select("id").eq("phoneNumber", phone_number).maybe_single().execute()
         if existing_phone and existing_phone.data:
             raise HTTPException(status_code=400, detail="Phone number is already in use")
+
+        role_res = supabase_admin.table("roles").select("id").eq("name", Roles.CANDIDATE).maybe_single().execute()
+        role_data = role_res.data if role_res else None
+        if not role_data:
+            try:
+                supabase_admin.table("roles").insert({
+                    "name": Roles.CANDIDATE,
+                    "description": "Job Applicant",
+                }).execute()
+            except Exception:
+                logger.exception("Could not initialize the candidate role")
+            role_res = supabase_admin.table("roles").select("id").eq("name", Roles.CANDIDATE).maybe_single().execute()
+            role_data = role_res.data if role_res else None
+        if not role_data:
+            raise HTTPException(
+                status_code=500,
+                detail="Candidate role is not initialized. Verify the roles table and retry registration.",
+            )
 
         # 3. Create user in Supabase Auth
         try:
@@ -69,12 +89,6 @@ class AuthService:
         except Exception as err:
             logger.warning(f"Could not immediately sign in new user: {err}")
 
-        # 5. Fetch CANDIDATE role
-        role_res = supabase_admin.table("roles").select("id").eq("name", Roles.CANDIDATE).single().execute()
-        role_data = role_res.data
-        if not role_data:
-            raise HTTPException(status_code=500, detail="System error: Candidate role not initialized")
-
         # 6. Insert profile into users table
         user_res = supabase_admin.table("users").insert({
             "email": email,
@@ -97,36 +111,48 @@ class AuthService:
         if not candidate:
             raise HTTPException(status_code=500, detail="Failed to create candidate profile")
 
-        # 8. Save local file
-        unique_file_name = f"{int(time.time() * 1000)}_{file_name}"
-        uploads_dir = os.path.join(os.getcwd(), "uploads")
-        os.makedirs(uploads_dir, exist_ok=True)
-        local_file_path = os.path.join(uploads_dir, unique_file_name)
-        with open(local_file_path, "wb") as f:
-            f.write(file_bytes)
-
-        # 9. Upload to Supabase Storage
-        file_path = unique_file_name
+        file_path = ""
+        local_file_path = ""
         try:
-            supabase_admin.storage.from_("resumes").upload(
-                unique_file_name,
-                file_bytes,
-                {"content-type": content_type}
+            file_path, file_name, content_type = store_resume(file_bytes, file_name, candidate["id"])
+            uploads_dir = os.path.join(os.getcwd(), "uploads")
+            os.makedirs(uploads_dir, exist_ok=True)
+            local_file_path = os.path.join(
+                uploads_dir,
+                f"{candidate['id']}_{time.time_ns()}_resume{os.path.splitext(file_name)[1].lower()}",
             )
-            public_url_data = supabase_admin.storage.from_("resumes").get_public_url(unique_file_name)
-            if public_url_data:
-                file_path = public_url_data
-        except Exception as storage_err:
-            logger.warning(f"Supabase storage upload failed, using local: {storage_err}")
+            with open(local_file_path, "wb") as resume_file:
+                resume_file.write(file_bytes)
 
-        # 10. Create initial resume record
-        supabase_admin.table("resumes").insert({
-            "candidateId": candidate["id"],
-            "filePath": file_path,
-            "fileName": file_name,
-            "fileType": content_type,
-            "parsedData": json.dumps({"experience": 3, "roleMatch": 50, "confidence": 50, "skills": []})
-        }).execute()
+            resume_res = supabase_admin.table("resumes").insert({
+                "candidateId": candidate["id"],
+                "filePath": file_path,
+                "fileName": file_name,
+                "fileType": content_type,
+                "parsedData": json.dumps({"experience": 3, "roleMatch": 50, "confidence": 50, "skills": []})
+            }).execute()
+            if not resume_res.data:
+                raise HTTPException(status_code=500, detail="Could not save resume details.")
+        except Exception:
+            remove_stored_resume(file_path)
+            if local_file_path and os.path.exists(local_file_path):
+                try:
+                    os.remove(local_file_path)
+                except OSError:
+                    logger.exception("Could not remove temporary resume after registration failure")
+            try:
+                supabase_admin.table("candidates").delete().eq("id", candidate["id"]).execute()
+            except Exception:
+                logger.exception("Could not remove candidate profile after resume upload failure")
+            try:
+                supabase_admin.table("users").delete().eq("id", new_user["id"]).execute()
+            except Exception:
+                logger.exception("Could not remove user profile after resume upload failure")
+            try:
+                supabase_admin.auth.admin.delete_user(auth_user.id)
+            except Exception:
+                logger.exception("Could not remove auth user after resume upload failure")
+            raise
 
         # 11. Async background AI parsing
         asyncio.create_task(AuthService._process_register_resume_parsing_async(
@@ -238,8 +264,8 @@ class AuthService:
             logger.warning(f"Login failed: {err}")
             raise HTTPException(status_code=401, detail="Invalid email or password")
 
-        user_profile_res = supabase_admin.table("users").select("id, fullName, email, phoneNumber, roles(name)").eq("email", email).single().execute()
-        user_profile = user_profile_res.data
+        user_profile_res = supabase_admin.table("users").select("id, fullName, email, phoneNumber, roles(name)").eq("email", email).maybe_single().execute()
+        user_profile = user_profile_res.data if user_profile_res else None
         if not user_profile:
             raise HTTPException(status_code=401, detail="User profile not found")
 
