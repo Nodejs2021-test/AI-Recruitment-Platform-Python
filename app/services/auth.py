@@ -7,7 +7,7 @@ from typing import Optional
 from fastapi import HTTPException, status
 from app.core.config import settings
 from app.core.constants import Roles
-from app.core.supabase import supabase_admin
+from app.core.supabase import create_supabase_auth_client, supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
 from app.services.ai import AIService
@@ -82,7 +82,7 @@ class AuthService:
         # 4. Sign in to get session tokens
         session_data = None
         try:
-            session_data = supabase_admin.auth.sign_in_with_password({
+            session_data = create_supabase_auth_client().auth.sign_in_with_password({
                 "email": email,
                 "password": password
             })
@@ -252,7 +252,7 @@ class AuthService:
     @staticmethod
     async def login_user(email: str, password: str, ip: Optional[str] = None) -> dict:
         try:
-            session_data = supabase_admin.auth.sign_in_with_password({
+            session_data = create_supabase_auth_client().auth.sign_in_with_password({
                 "email": email,
                 "password": password
             })
@@ -299,7 +299,7 @@ class AuthService:
             raise HTTPException(status_code=400, detail="Refresh token is required")
 
         try:
-            res = supabase_admin.auth.refresh_session(refresh_token)
+            res = create_supabase_auth_client().auth.refresh_session(refresh_token)
             if not res or not res.session:
                 raise HTTPException(status_code=403, detail="Invalid or expired refresh token")
             return {"accessToken": res.session.access_token}

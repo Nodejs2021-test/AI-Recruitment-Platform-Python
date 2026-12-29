@@ -12,6 +12,13 @@ supabase_admin: Client = create_client(
     settings.SUPABASE_SERVICE_ROLE_KEY
 )
 
+def create_supabase_auth_client() -> Client:
+    """Create an isolated client for user sign-in/refresh so supabase_admin keeps service_role headers."""
+    return create_client(
+        settings.SUPABASE_URL,
+        settings.SUPABASE_SERVICE_ROLE_KEY
+    )
+
 def ensure_resumes_bucket_exists():
     try:
         buckets = supabase_admin.storage.list_buckets()

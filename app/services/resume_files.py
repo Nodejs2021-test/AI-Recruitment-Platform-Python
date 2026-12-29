@@ -9,7 +9,8 @@ from urllib.parse import unquote, urlsplit
 
 from fastapi import HTTPException
 
-from app.core.supabase import supabase_admin
+from app.core.config import settings
+from app.core.supabase import ensure_resumes_bucket_exists, supabase_admin
 
 logger = logging.getLogger("resume_files")
 
@@ -127,19 +128,43 @@ def store_resume(file_bytes: bytes, file_name: str, candidate_id: int) -> tuple[
     storage_key = f"{candidate_id}/{uuid.uuid4().hex}{extension}"
     bucket = supabase_admin.storage.from_("resumes")
     try:
-        bucket.upload(storage_key, file_bytes, {"content-type": content_type})
+        try:
+            bucket.upload(storage_key, file_bytes, {"content-type": content_type})
+        except Exception as upload_err:
+            err_text = str(upload_err).lower()
+            if "bucket" in err_text and "not found" in err_text:
+                logger.warning("Resumes bucket missing during upload; attempting to create and retry.")
+                ensure_resumes_bucket_exists()
+                bucket.upload(storage_key, file_bytes, {"content-type": content_type})
+            else:
+                raise
+
         file_path = bucket.get_public_url(storage_key)
         if isinstance(file_path, dict):
             file_path = file_path.get("publicUrl") or file_path.get("publicURL")
+        if isinstance(file_path, str):
+            file_path = file_path.rstrip("?")
         if not isinstance(file_path, str) or not file_path:
             bucket.remove([storage_key])
             raise RuntimeError("Storage did not return a resume path.")
         return file_path, safe_name, content_type
     except Exception as err:
-        logger.exception("Could not save resume to object storage")
+        logger.exception(
+            "Could not save resume to object storage (candidate_id=%s, key=%s, content_type=%s, size=%s): %s",
+            candidate_id,
+            storage_key,
+            content_type,
+            len(file_bytes),
+            err,
+        )
+        detail = (
+            "Resume storage is temporarily unavailable. Please try again."
+            if settings.ENVIRONMENT.lower() == "production"
+            else f"Resume storage error: {type(err).__name__}: {err}"
+        )
         raise HTTPException(
             status_code=503,
-            detail="Resume storage is temporarily unavailable. Please try again.",
+            detail=detail,
         ) from err
 
 
