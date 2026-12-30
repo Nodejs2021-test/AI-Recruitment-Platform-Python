@@ -1,12 +1,15 @@
 import logging
+from fastapi import HTTPException
 from app.services.ai.client import get_ai_client, MODEL_NAME
-from app.services.ai.extractor import extract_text_from_file
+from app.services.ai.extractor import extract_text
 from app.services.ai.parser import clean_and_parse_json
 
 logger = logging.getLogger("agent.resume_optimizer")
 
 async def analyze_and_match_resume(file_path: str, job_description: str) -> dict:
-    raw_text = extract_text_from_file(file_path)
+    raw_text = await extract_text(file_path)
+    if not raw_text:
+        raise HTTPException(status_code=422, detail="No text could be read from this CV. Try a text-based PDF or DOCX file.")
     client = get_ai_client()
 
     logger.info(f"[AGENT: ResumeOptimizer] Matching CV against JD using {MODEL_NAME}...")
@@ -48,13 +51,8 @@ Candidate Resume:
         }
     except Exception as err:
         logger.error(f"[AGENT: ResumeOptimizer] Match analysis failed: {err}")
-        return {
-            "matchPercentage": 50,
-            "missingSkills": ["Core Job Skills"],
-            "keywords": ["Technical Proficiency"],
-            "suggestions": ["Align your experience bullet points with the job requirements."],
-            "originalResumeText": raw_text
-        }
+        raise HTTPException(status_code=503, detail="Resume analysis is currently unavailable. Please try again.") from err
+
 
 async def generate_optimized_resume(job_description: str, original_resume_text: str) -> dict:
     client = get_ai_client()
@@ -119,16 +117,4 @@ Original Resume Content:
         return clean_and_parse_json(content)
     except Exception as err:
         logger.error(f"[AGENT: ResumeOptimizer] Resume optimization failed: {err}")
-        return {
-            "personalInfo": {
-                "fullName": "Candidate",
-                "email": "",
-                "phoneNumber": "",
-                "location": ""
-            },
-            "summary": "Experienced software professional with demonstrated history in modern applications.",
-            "skills": ["Software Engineering", "Problem Solving", "System Design"],
-            "experience": [],
-            "projects": [],
-            "education": []
-        }
+        raise HTTPException(status_code=503, detail="Resume optimization is currently unavailable. Please try again.") from err

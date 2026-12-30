@@ -1,5 +1,6 @@
-from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, HTTPException, status
+from fastapi import APIRouter, Depends, Request, Response, UploadFile, File, Form, status
 from typing import Optional
+from urllib.parse import quote
 from app.models.candidates import (
     ApplyJobInput, RateSkillsInput, UpdateProfileInput,
     UpdateStatusInput, AddNoteInput, OptimizeResumeInput
@@ -7,7 +8,7 @@ from app.models.candidates import (
 from app.services.candidates import CandidateService
 from app.services.resume_files import MAX_RESUME_SIZE_BYTES
 from app.core.constants import Roles
-from app.core.security import require_role, get_client_ip
+from app.core.security import get_current_user, require_role, get_client_ip
 
 router = APIRouter(prefix="/api/candidates", tags=["candidates"])
 
@@ -135,6 +136,15 @@ async def optimize_resume(
     return await CandidateService.optimize_resume(
         job_description=payload.jobDescription,
         original_resume_text=payload.originalResumeText
+    )
+
+@router.get("/resumes/{id}/download", status_code=status.HTTP_200_OK)
+async def download_resume(id: int, current_user: dict = Depends(get_current_user)):
+    content, resume = await CandidateService.get_local_resume(resume_id=id, user=current_user)
+    return Response(
+        content=content,
+        media_type=resume.get("fileType") or "application/octet-stream",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(resume.get('fileName') or 'resume')}"},
     )
 
 # --- HR / ADMIN ENDPOINTS ---

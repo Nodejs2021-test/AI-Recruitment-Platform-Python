@@ -1,3 +1,5 @@
+import functools
+import html as html_lib
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -8,85 +10,75 @@ from app.core.supabase import supabase_admin
 
 logger = logging.getLogger("email")
 
+
+def _escape_arguments(send):
+    """Names, notes and links come from users, so escape them before they are placed in the HTML."""
+    @functools.wraps(send)
+    def wrapper(*args, **kwargs):
+        def escape(value):
+            return html_lib.escape(value) if isinstance(value, str) else value
+        return send(*[escape(a) for a in args], **{k: escape(v) for k, v in kwargs.items()})
+    return wrapper
+
 class EmailService:
     @staticmethod
-    def _send_mail(to: str, subject: str, html: str) -> bool:
+    def _send_mail(to: str, subject: str, html: str, log_body: bool = True) -> bool:
+        """Send one email and record the real outcome. Returns True only if it was handed to the mail server."""
+        # Recipient and subject are plain text headers, not HTML.
+        to = html_lib.unescape(to)
+        subject = " ".join(html_lib.unescape(subject).split())
         from_email = settings.SMTP_FROM or "no-reply@recruitmentplatform.local"
-        host = settings.SMTP_HOST
-        port = settings.SMTP_PORT
-        user = settings.SMTP_USER
-        password = settings.SMTP_PASS
+        body = html if log_body else "[not stored: contains a private link]"
 
-        # Strip HTML for console logging
-        plain_text = re.sub(r'<[^>]*>', '', html)
-
-        if not user or not password:
-            logger.info("\n--- [MOCK EMAIL SENT] ---")
-            logger.info(f"From: {from_email}\nTo: {to}\nSubject: {subject}\nContent:\n{plain_text}")
-            logger.info("-------------------------\n")
-            try:
-                supabase_admin.table("email_logs").insert({
-                    "recipient": to,
-                    "subject": subject,
-                    "body": html,
-                    "status": "SENT_MOCK"
-                }).execute()
-            except Exception as e:
-                logger.error(f"Failed to record email log: {e}")
-            return True
+        if not settings.SMTP_USER or not settings.SMTP_PASS:
+            logger.warning(f"SMTP is not configured. Email not sent: {subject}")
+            if settings.ENVIRONMENT.lower() != "production":
+                logger.info(f"[MOCK EMAIL] To: {to}\n{re.sub(r'<[^>]*>', '', html)}")
+            EmailService._record(to, subject, body, "SENT_MOCK")
+            return False
 
         try:
             msg = MIMEMultipart("alternative")
             msg["Subject"] = subject
             msg["From"] = from_email
             msg["To"] = to
+            msg.attach(MIMEText(html, "html"))
 
-            part = MIMEText(html, "html")
-            msg.attach(part)
-
-            server = smtplib.SMTP(host, port, timeout=3)
-            if port == 465:
-                server = smtplib.SMTP_SSL(host, port, timeout=3)
-            elif port == 587:
-                server.starttls()
-
-            if user and password:
-                server.login(user, password)
-
-            server.sendmail(from_email, [to], msg.as_string())
-            server.quit()
-
-            logger.info(f"[EMAIL SENT] To: {to}, Subject: {subject}")
-            supabase_admin.table("email_logs").insert({
-                "recipient": to,
-                "subject": subject,
-                "body": html,
-                "status": "SENT"
-            }).execute()
-            return True
+            smtp_class = smtplib.SMTP_SSL if settings.SMTP_PORT == 465 else smtplib.SMTP
+            with smtp_class(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as server:
+                if settings.SMTP_PORT == 587:
+                    server.starttls()
+                server.login(settings.SMTP_USER, settings.SMTP_PASS)
+                server.sendmail(from_email, [to], msg.as_string())
         except Exception as err:
-            logger.warning(f"SMTP failed, falling back to mock mode. Error: {err}")
-            logger.info("\n--- [FALLBACK MOCK EMAIL SENT] ---")
-            logger.info(f"From: {from_email}\nTo: {to}\nSubject: {subject}\nContent:\n{plain_text}")
-            logger.info("----------------------------------\n")
-            try:
-                supabase_admin.table("email_logs").insert({
-                    "recipient": to,
-                    "subject": subject,
-                    "body": html,
-                    "status": "SENT_MOCK"
-                }).execute()
-            except Exception as e:
-                logger.error(f"Failed to record email log: {e}")
-            return True
+            logger.error(f"Email could not be sent ({subject}): {err}")
+            EmailService._record(to, subject, body, "FAILED")
+            return False
+
+        logger.info(f"[EMAIL SENT] Subject: {subject}")
+        EmailService._record(to, subject, body, "SENT")
+        return True
 
     @staticmethod
+    def _record(to: str, subject: str, body: str, status: str) -> None:
+        try:
+            supabase_admin.table("email_logs").insert({
+                "recipient": to,
+                "subject": subject[:255],
+                "body": body,
+                "status": status
+            }).execute()
+        except Exception as e:
+            logger.error(f"Failed to record email log: {e}")
+
+    @staticmethod
+    @_escape_arguments
     def send_registration_email(full_name: str, recipient_email: str) -> bool:
-        subject = "Welcome to AI Recruitment Platform!"
+        subject = f"Welcome to {settings.APP_NAME}!"
         html = f"""
         <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 8px;">
           <h2 style="color: #4f46e5;">Welcome, {full_name}!</h2>
-          <p>Thank you for registering on our AI-Powered Recruitment Platform. Your account has been successfully created.</p>
+          <p>Thank you for registering on {settings.APP_NAME}. Your account has been successfully created.</p>
           <p>You can now browse open positions, apply with one click, and track your assessment and interview progress.</p>
           <div style="margin: 24px 0;">
             <a href="{settings.FRONTEND_URL}/login" style="background-color: #4f46e5; color: white; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold; display: inline-block;">Log in to Your Dashboard</a>
@@ -97,13 +89,14 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
+    @_escape_arguments
     def send_test_invitation_email(candidate_name: str, recipient_email: str, job_title: str, test_link: str) -> bool:
         subject = f"Next Steps: AI Technical Assessment for {job_title}"
         html = f"""
         <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 8px;">
           <h2 style="color: #4f46e5;">Hello {candidate_name},</h2>
           <p>Thank you for applying for the <strong>{job_title}</strong> role!</p>
-          <p>Your resume has been successfully analyzed. The next step is a 15-minute adaptive technical assessment designed to evaluate your skills.</p>
+          <p>Your resume has been successfully analyzed. The next step is a {settings.ASSESSMENT_DURATION_MINUTES}-minute adaptive technical assessment designed to evaluate your skills.</p>
           <div style="margin: 24px 0;">
             <a href="{test_link}" style="background-color: #4f46e5; color: white; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold; display: inline-block;">Start Assessment</a>
           </div>
@@ -113,6 +106,7 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
+    @_escape_arguments
     def send_shortlist_email(candidate_name: str, recipient_email: str, availability_link: str) -> bool:
         subject = "Congratulations! You Have Been Shortlisted"
         html = f"""
@@ -129,6 +123,7 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
+    @_escape_arguments
     def send_rejection_email(candidate_name: str, recipient_email: str, job_title: str) -> bool:
         subject = "Application Status Update"
         html = f"""
@@ -144,6 +139,7 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
+    @_escape_arguments
     def send_selection_email(candidate_name: str, recipient_email: str, job_title: str) -> bool:
         subject = f"Job Offer / Selection Update: {job_title}"
         html = f"""
@@ -157,6 +153,7 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
+    @_escape_arguments
     def send_interview_scheduled_email(candidate_name: str, recipient_email: str, job_title: str, date: str, time_slot: str, interviewer: str, meeting_link: str, time_zone: str = "") -> bool:
         subject = "Interview Scheduled - Congratulations!"
         time_zone_label = f" ({time_zone})" if time_zone else ""
@@ -177,6 +174,7 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
+    @_escape_arguments
     def send_interview_approval_request_email(
         interviewer_email: str,
         interviewer_name: str,
@@ -212,6 +210,7 @@ class EmailService:
         return EmailService._send_mail(interviewer_email, subject, html)
 
     @staticmethod
+    @_escape_arguments
     def send_interview_request_update_email(
         recipient_email: str,
         candidate_name: str,
@@ -233,6 +232,7 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
+    @_escape_arguments
     def send_interview_cancellation_email(recipient_email: str, candidate_name: str, job_title: str, date: str, time_slot: str) -> bool:
         subject = f"Interview cancelled: {candidate_name} - {job_title}"
         html = f"""
@@ -246,23 +246,7 @@ class EmailService:
         return EmailService._send_mail(recipient_email, subject, html)
 
     @staticmethod
-    def send_hr_interview_notification_email(hr_email: str, candidate_name: str, job_title: str, date: str, time_slot: str, interviewer: str, meeting_link: str) -> bool:
-        subject = f"Interview Confirmed: {candidate_name} - {job_title}"
-        html = f"""
-        <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 8px;">
-          <h2 style="color: #4f46e5;">Interview Booking Confirmed</h2>
-          <p>You have successfully scheduled an interview with <strong>{candidate_name}</strong> for the <strong>{job_title}</strong> position.</p>
-          <table style="width: 100%; margin: 20px 0; border-collapse: collapse;">
-            <tr><td style="padding: 8px 0; font-weight: bold; width: 120px;">Date:</td><td>{date}</td></tr>
-            <tr><td style="padding: 8px 0; font-weight: bold;">Time Slot:</td><td>{time_slot}</td></tr>
-            <tr><td style="padding: 8px 0; font-weight: bold;">Interviewer:</td><td>{interviewer}</td></tr>
-            <tr><td style="padding: 8px 0; font-weight: bold;">Meeting Link:</td><td><a href="{meeting_link}" style="color: #4f46e5;">Join Meeting</a></td></tr>
-          </table>
-        </div>
-        """
-        return EmailService._send_mail(hr_email, subject, html)
-
-    @staticmethod
+    @_escape_arguments
     def send_assessment_completed_email(hr_email: str, candidate_name: str, job_title: str, score: float, recommendation: str) -> bool:
         subject = f"Assessment Completed: {candidate_name} - {job_title}"
         score_color = "#10b981" if score >= 70 else "#ef4444"
@@ -280,8 +264,9 @@ class EmailService:
         return EmailService._send_mail(hr_email, subject, html)
 
     @staticmethod
+    @_escape_arguments
     def send_password_reset_email(recipient_email: str, reset_link: str) -> bool:
-        subject = "Reset Your Password - AI Recruitment Platform"
+        subject = f"Reset Your Password - {settings.APP_NAME}"
         html = f"""
         <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 8px;">
           <h2 style="color: #4f46e5;">Password Reset Request</h2>
@@ -292,9 +277,10 @@ class EmailService:
           <p>If you did not request this, please ignore this email.</p>
         </div>
         """
-        return EmailService._send_mail(recipient_email, subject, html)
+        return EmailService._send_mail(recipient_email, subject, html, log_body=False)
 
     @staticmethod
+    @_escape_arguments
     def send_interview_reminder_email(candidate_name: str, recipient_email: str, job_title: str, date: str, time_slot: str, interview_mode: str, meeting_link_or_venue: str, additional_instructions: str = "", custom_message: str = "", time_zone: str = "") -> bool:
         subject = f"Interview Reminder - {job_title}"
         venue_label = "Meeting Link" if interview_mode == "Online" else "Venue Location"

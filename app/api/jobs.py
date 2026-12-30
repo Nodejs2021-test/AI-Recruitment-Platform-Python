@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, Request, UploadFile, File, Query, status
 from typing import Optional
 from app.models.jobs import CreateJobInput, UpdateJobInput
 from app.services.jobs import JobService
+from app.services.resume_files import MAX_RESUME_SIZE_BYTES
 from app.core.constants import Roles
 from app.core.security import require_role, get_optional_user, get_client_ip
 
@@ -12,7 +13,7 @@ async def parse_jd(
     jdFile: UploadFile = File(...),
     current_user: dict = Depends(require_role([Roles.HR, Roles.ADMIN]))
 ):
-    file_bytes = await jdFile.read()
+    file_bytes = await jdFile.read(MAX_RESUME_SIZE_BYTES + 1)
     return await JobService.parse_job_description(
         file_bytes=file_bytes,
         file_name=jdFile.filename or "jd.pdf"

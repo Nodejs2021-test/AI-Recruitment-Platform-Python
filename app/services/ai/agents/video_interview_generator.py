@@ -112,22 +112,3 @@ Return ONLY a valid JSON object:
             "nextQuestion": next_q,
             "isFinished": is_finished
         }
-
-    @staticmethod
-    async def generate_questions(
-        job_title: str,
-        job_description: str,
-        cv_text: str,
-        skills_with_ratings: List[Dict[str, Any]],
-        round1_score: float
-    ) -> List[str]:
-        return [
-            f"So, to get us started, can you tell me a little about yourself and how you got into working as a {job_title}?",
-            "That's great. Roughly how many projects have you worked on so far, and what kind of projects were they?",
-            "Out of all of those, which one was the most challenging for you, and what made it so tough?",
-            "Okay, so what were the biggest difficulties you actually ran into on that project?",
-            "And how did you go about solving those challenges?",
-            "Tell me a bit more about your own role there. What were you personally responsible for?",
-            "Which technologies did you use on that project, and why did you pick those over the alternatives?",
-            f"Last one from me. Could you write out or walk me through the code and logic you'd use for a core piece of a {job_title} project?",
-        ]

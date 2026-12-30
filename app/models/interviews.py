@@ -14,12 +14,20 @@ class BookInterviewInput(BaseModel):
     slotId: int = Field(..., gt=0)
     interviewerName: str = Field(..., min_length=1)
     interviewerEmail: EmailStr
-    meetingLink: str = Field(..., min_length=1)
+    meetingLink: str = Field(..., min_length=1, max_length=2000)
 
     @field_validator("interviewerEmail")
     @classmethod
     def normalize_interviewer_email(cls, value: str) -> str:
         return value.strip().lower()
+
+    @field_validator("meetingLink")
+    @classmethod
+    def require_web_link(cls, value: str) -> str:
+        value = value.strip()
+        if not value.lower().startswith(("https://", "http://")):
+            raise ValueError("Enter a meeting link that starts with https://")
+        return value
 
 
 class InterviewDecisionInput(BaseModel):
@@ -33,9 +41,6 @@ class AlternativeInterviewSlotInput(BaseModel):
     timeZone: str = Field(..., min_length=1, max_length=100)
     notes: Optional[str] = Field(default=None, max_length=2000)
 
-
-class ConfirmInterviewInput(BaseModel):
-    notes: Optional[str] = Field(default=None, max_length=2000)
 
 class SendReminderInput(BaseModel):
     date: Optional[str] = None

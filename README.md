@@ -47,3 +47,10 @@ python -m uvicorn app.main:app --port 8001 --reload
 - **Health Check**: `http://localhost:8001/health`
 - **Interactive Swagger Docs**: `http://localhost:8001/docs`
 - **ReDoc Documentation**: `http://localhost:8001/redoc`
+
+### 5. Run the Tests
+```bash
+python -m pip install pytest
+python -m pytest tests
+```
+The tests use an in-memory database and never contact Supabase, Gemini or SMTP.

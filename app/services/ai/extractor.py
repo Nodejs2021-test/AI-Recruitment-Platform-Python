@@ -1,3 +1,4 @@
+import asyncio
 import os
 import logging
 from pypdf import PdfReader
@@ -32,3 +33,8 @@ def extract_text_from_file(file_path: str) -> str:
     except Exception as err:
         logger.error(f"File text extraction failed for {file_path}: {err}")
         return ""
+
+
+async def extract_text(file_path: str) -> str:
+    """Parsing a document is CPU and disk work, so it runs in a worker thread."""
+    return (await asyncio.to_thread(extract_text_from_file, file_path)).strip()

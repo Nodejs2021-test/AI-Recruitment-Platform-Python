@@ -1,10 +1,13 @@
-import json
 import asyncio
+import json
 import logging
-from datetime import datetime, timezone
+import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Optional, List, Any
 from fastapi import HTTPException
+from app.core.concurrency import fetch_all, run_in_background, run_query, spawn
 from app.core.config import settings
 from app.core.constants import InterviewStatus, InterviewMode, ApplicationStatus, JobStatus, Roles
 from app.core.supabase import supabase_admin
@@ -13,6 +16,12 @@ from app.services.email import EmailService
 from app.services.ai import AIService
 
 logger = logging.getLogger("interviews_service")
+
+# A candidate who is still talking when the slot ends may finish; after this the session is closed.
+SESSION_GRACE = timedelta(minutes=30)
+STATUS_REFRESH_SECONDS = 60
+AUDIT_LOG_LIMIT = 500
+_next_status_refresh = 0.0
 
 INTERVIEW_TIME_SLOTS = (
     "09:00 - 10:00", "10:00 - 11:00", "11:00 - 12:00",
@@ -51,13 +60,36 @@ def _parse_utc(value: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def _load_json(value: Any) -> dict:
+    """The venue and additionalInstructions columns hold either plain text or a JSON object."""
+    try:
+        parsed = json.loads(value) if value else {}
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _without_internal_data(interview: dict) -> dict:
+    """Separate the AI evaluation and session transcript from the text HR may edit and send."""
+    report = _load_json(interview.get("additionalInstructions"))
+    session = _load_json(interview.get("venue"))
+    cleaned = dict(interview)
+    if report:
+        cleaned["additionalInstructions"] = None
+        cleaned["evaluationReport"] = report
+    if session:
+        cleaned["venue"] = None
+        cleaned["sessionTranscript"] = session
+    return cleaned
+
+
 class InterviewService:
     @staticmethod
     async def submit_candidate_slots(slots: List[Any], user_id: int, ip: Optional[str] = None) -> List[dict]:
-        cand_res = supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single().execute()
+        cand_res = await run_query(supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single())
         candidate = cand_res.data if cand_res else None
         if not candidate:
-            c_ins = supabase_admin.table("candidates").insert({"userId": user_id}).execute()
+            c_ins = await run_query(supabase_admin.table("candidates").insert({"userId": user_id}))
             candidate = c_ins.data[0] if c_ins.data else None
 
         if not candidate:
@@ -84,10 +116,10 @@ class InterviewService:
         if not slots_to_insert:
             raise HTTPException(status_code=400, detail="At least one valid future availability slot is required")
 
-        supabase_admin.table("interview_slots").delete().eq("candidateId", candidate_id).eq("status", "AVAILABLE").execute()
+        await run_query(supabase_admin.table("interview_slots").delete().eq("candidateId", candidate_id).eq("status", "AVAILABLE"))
         created_slots = []
         if slots_to_insert:
-            ins = supabase_admin.table("interview_slots").insert(slots_to_insert).execute()
+            ins = await run_query(supabase_admin.table("interview_slots").insert(slots_to_insert))
             created_slots = ins.data or []
 
         AuditService.log(user_id, "SUBMIT_AVAILABILITY_SLOTS", ip, f"Candidate submitted {len(created_slots)} available slots")
@@ -95,18 +127,18 @@ class InterviewService:
 
     @staticmethod
     async def get_candidate_slots(user_id: int) -> List[dict]:
-        cand_res = supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single().execute()
+        cand_res = await run_query(supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single())
         candidate = cand_res.data if cand_res else None
         if not candidate:
             return []
-        res = supabase_admin.table("interview_slots").select("*").eq("candidateId", candidate["id"]).execute()
+        res = await run_query(supabase_admin.table("interview_slots").select("*").eq("candidateId", candidate["id"]))
         return res.data or []
 
     @staticmethod
     async def get_applicant_slots(candidate_id: int) -> List[dict]:
-        res = supabase_admin.table("interview_slots").select("*").eq("candidateId", candidate_id).in_(
+        res = await run_query(supabase_admin.table("interview_slots").select("*").eq("candidateId", candidate_id).in_(
             "status", ["AVAILABLE", "PENDING_APPROVAL", "ALTERNATIVE_TIME_REQUIRED"]
-        ).execute()
+        ))
         now = datetime.now(timezone.utc)
         active_slots = []
         for slot in res.data or []:
@@ -131,14 +163,14 @@ class InterviewService:
         hr_user_email: str,
         ip: Optional[str] = None
     ) -> dict:
-        slot_res = supabase_admin.table("interview_slots").select("*").eq("id", slot_id).single().execute()
+        slot_res = await run_query(supabase_admin.table("interview_slots").select("*").eq("id", slot_id).maybe_single())
         slot = slot_res.data
         if not slot:
             raise HTTPException(status_code=404, detail="Interview slot not found")
         if slot.get("status") != "AVAILABLE":
             raise HTTPException(status_code=409, detail="Candidate availability is no longer available")
 
-        app_res = supabase_admin.table("applications").select("*, candidate:candidates(user:users(*)), job:jobs(*)").eq("id", application_id).single().execute()
+        app_res = await run_query(supabase_admin.table("applications").select("*, candidate:candidates(user:users(id, fullName, email, phoneNumber)), job:jobs(*)").eq("id", application_id).maybe_single())
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Application not found")
@@ -147,9 +179,9 @@ class InterviewService:
         if application_candidate_id is None or slot.get("candidateId") != application_candidate_id:
             raise HTTPException(status_code=400, detail="Selected availability does not belong to this candidate")
 
-        interviewer_res = supabase_admin.table("users").select("id, email, fullName, roles(name)").ilike(
+        interviewer_res = await run_query(supabase_admin.table("users").select("id, email, fullName, roles(name)").ilike(
             "email", interviewer_email.strip()
-        ).maybe_single().execute()
+        ).maybe_single())
         interviewer = interviewer_res.data if interviewer_res else None
         interviewer_role = (interviewer or {}).get("roles", {})
         interviewer_role = interviewer_role.get("name") if isinstance(interviewer_role, dict) else None
@@ -176,7 +208,7 @@ class InterviewService:
         cand_name = cand_user.get("fullName", "Candidate")
         job_title = application.get("job", {}).get("title", "Position") if isinstance(application.get("job"), dict) else "Position"
 
-        availability = supabase_admin.table("interviews").select("id").eq(
+        availability = await run_query(supabase_admin.table("interviews").select("id").eq(
             "interviewerEmail", interviewer["email"].lower()
         ).eq("startAt", start_at.isoformat()).in_(
             "status",
@@ -185,46 +217,48 @@ class InterviewService:
                 InterviewStatus.ALTERNATIVE_TIME_SUGGESTED, InterviewStatus.RESCHEDULED,
                 InterviewStatus.CONFIRMED, InterviewStatus.SCHEDULED,
             ],
-        ).limit(1).execute()
-        proposed_availability = supabase_admin.table("interviews").select("id").eq(
+        ).limit(1))
+        proposed_availability = await run_query(supabase_admin.table("interviews").select("id").eq(
             "interviewerEmail", interviewer["email"].lower()
         ).eq("proposedStartAt", start_at.isoformat()).eq(
             "status", InterviewStatus.ALTERNATIVE_TIME_SUGGESTED
-        ).limit(1).execute()
+        ).limit(1))
         if availability.data or proposed_availability.data:
-            return InterviewService._create_unavailable_request(
+            return await asyncio.to_thread(
+                InterviewService._create_unavailable_request,
                 interview_payload, slot_id, interviewer, interviewer_name,
                 cand_name, job_title, time_zone, meeting_link, hr_user_id, ip,
             )
 
         # Legacy scheduled interviews predate normalized interviewer email/time fields.
-        legacy_busy = supabase_admin.table("interviews").select("id").eq(
+        legacy_busy = await run_query(supabase_admin.table("interviews").select("id").eq(
             "interviewerName", interviewer.get("fullName") or interviewer_name.strip()
         ).eq("date", slot["date"]).eq("timeSlot", slot["timeSlot"]).eq(
             "status", InterviewStatus.SCHEDULED
-        ).limit(1).execute()
+        ).limit(1))
         if legacy_busy.data:
-            return InterviewService._create_unavailable_request(
+            return await asyncio.to_thread(
+                InterviewService._create_unavailable_request,
                 interview_payload, slot_id, interviewer, interviewer_name,
                 cand_name, job_title, time_zone, meeting_link, hr_user_id, ip,
             )
 
-        reserved = supabase_admin.table("interview_slots").update({
+        reserved = await run_query(supabase_admin.table("interview_slots").update({
             "status": InterviewStatus.PENDING_APPROVAL
-        }).eq("id", slot_id).eq("status", "AVAILABLE").execute()
+        }).eq("id", slot_id).eq("status", "AVAILABLE"))
         if not reserved.data:
             raise HTTPException(status_code=409, detail="Candidate availability was just reserved by another request")
 
         interview_payload["status"] = InterviewStatus.PENDING_APPROVAL
         try:
-            int_res = supabase_admin.table("interviews").insert(interview_payload).execute()
+            int_res = await run_query(supabase_admin.table("interviews").insert(interview_payload))
             interview = int_res.data[0] if int_res.data else None
             if not interview:
                 raise HTTPException(status_code=500, detail="Interview request could not be created")
         except Exception as exc:
-            supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
+            await run_query(supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
                 "id", slot_id
-            ).eq("status", InterviewStatus.PENDING_APPROVAL).execute()
+            ).eq("status", InterviewStatus.PENDING_APPROVAL))
             message = str(exc).lower()
             if "duplicate key" in message or "interviewer_schedule" in message:
                 raise HTTPException(status_code=409, detail="Interviewer time was just booked. Select another slot") from exc
@@ -312,21 +346,17 @@ class InterviewService:
         meeting_link: str,
         availability_note: Optional[str] = None,
     ) -> None:
-        try:
-            EmailService.send_interview_approval_request_email(
-                interviewer_email=interviewer["email"],
-                interviewer_name=interviewer.get("fullName") or interviewer_name,
-                candidate_name=candidate_name,
-                job_title=job_title,
-                date=date,
-                time_slot=time_slot,
-                time_zone=time_zone,
-                meeting_link=meeting_link,
-                frontend_url=settings.FRONTEND_URL,
-                availability_note=availability_note or "",
-            )
-        except Exception:
-            logger.exception("Interview request created, but interviewer notification failed")
+        run_in_background(EmailService.send_interview_approval_request_email, interviewer_email=interviewer["email"],
+            interviewer_name=interviewer.get("fullName") or interviewer_name,
+            candidate_name=candidate_name,
+            job_title=job_title,
+            date=date,
+            time_slot=time_slot,
+            time_zone=time_zone,
+            meeting_link=meeting_link,
+            frontend_url=settings.FRONTEND_URL,
+            availability_note=availability_note or "",
+        )
 
     @staticmethod
     def _get_interview_for_interviewer(interview_id: int, user: dict) -> dict:
@@ -348,7 +378,7 @@ class InterviewService:
         user: dict,
         ip: Optional[str] = None,
     ) -> dict:
-        interview = InterviewService._get_interview_for_interviewer(interview_id, user)
+        interview = await asyncio.to_thread(InterviewService._get_interview_for_interviewer, interview_id, user)
         if interview.get("status") != InterviewStatus.PENDING_APPROVAL:
             raise HTTPException(status_code=409, detail="This interview request is no longer awaiting approval")
 
@@ -357,40 +387,40 @@ class InterviewService:
             if interview.get("startAt") and _parse_utc(interview["startAt"]) <= datetime.now(timezone.utc):
                 slot_id = interview.get("candidateSlotId")
                 if slot_id:
-                    supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
+                    await run_query(supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
                         "id", slot_id
-                    ).eq("status", InterviewStatus.PENDING_APPROVAL).execute()
-                supabase_admin.table("interviews").update({
+                    ).eq("status", InterviewStatus.PENDING_APPROVAL))
+                await run_query(supabase_admin.table("interviews").update({
                     "status": InterviewStatus.UNAVAILABLE,
                     "availabilityNote": "The requested time passed before the interviewer approved it.",
-                }).eq("id", interview_id).eq("status", InterviewStatus.PENDING_APPROVAL).execute()
+                }).eq("id", interview_id).eq("status", InterviewStatus.PENDING_APPROVAL))
                 raise HTTPException(status_code=409, detail="This interview time has passed; ask the recruiter for a new request")
             slot_id = interview.get("candidateSlotId")
             if slot_id:
-                slot_update = supabase_admin.table("interview_slots").update({"status": "BOOKED"}).eq(
+                slot_update = await run_query(supabase_admin.table("interview_slots").update({"status": "BOOKED"}).eq(
                     "id", slot_id
-                ).eq("status", InterviewStatus.PENDING_APPROVAL).execute()
+                ).eq("status", InterviewStatus.PENDING_APPROVAL))
                 if not slot_update.data:
                     raise HTTPException(status_code=409, detail="Candidate availability is no longer reserved")
         else:
             slot_id = interview.get("candidateSlotId")
             if slot_id:
-                supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
+                await run_query(supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
                     "id", slot_id
-                ).eq("status", InterviewStatus.PENDING_APPROVAL).execute()
+                ).eq("status", InterviewStatus.PENDING_APPROVAL))
 
-        updated = supabase_admin.table("interviews").update({
+        updated = await run_query(supabase_admin.table("interviews").update({
             "status": next_status,
             "approvalNotes": notes,
             "respondedById": user["id"],
             "respondedAt": datetime.now(timezone.utc).isoformat(),
-        }).eq("id", interview_id).eq("status", InterviewStatus.PENDING_APPROVAL).execute()
+        }).eq("id", interview_id).eq("status", InterviewStatus.PENDING_APPROVAL))
         if not updated.data:
             raise HTTPException(status_code=409, detail="Interview request was updated by another user")
 
         AuditService.log(user["id"], f"INTERVIEW_{decision}", ip, f"Responded to interview request ID: {interview_id}")
-        InterviewService._notify_requester_interview_update(
-            interview, next_status, notes or ""
+        run_in_background(
+            InterviewService._notify_requester_interview_update, interview, next_status, notes or ""
         )
         return updated.data[0]
 
@@ -404,22 +434,22 @@ class InterviewService:
         user: dict,
         ip: Optional[str] = None,
     ) -> dict:
-        interview = InterviewService._get_interview_for_interviewer(interview_id, user)
+        interview = await asyncio.to_thread(InterviewService._get_interview_for_interviewer, interview_id, user)
         if interview.get("status") not in (
             InterviewStatus.PENDING_APPROVAL, InterviewStatus.UNAVAILABLE, InterviewStatus.REJECTED
         ):
             raise HTTPException(status_code=409, detail="An alternative cannot be suggested for this interview status")
         start_at, end_at = _resolve_slot(date, time_slot, time_zone)
 
-        app_res = supabase_admin.table("applications").select("candidateId").eq(
+        app_res = await run_query(supabase_admin.table("applications").select("candidateId").eq(
             "id", interview["applicationId"]
-        ).single().execute()
+        ).maybe_single())
         candidate_id = (app_res.data or {}).get("candidateId")
-        slot_res = supabase_admin.table("interview_slots").select("*").eq(
+        slot_res = await run_query(supabase_admin.table("interview_slots").select("*").eq(
             "candidateId", candidate_id
         ).eq("date", date        ).eq("timeSlot", time_slot).eq(
             "status", "AVAILABLE"
-        ).limit(1).execute()
+        ).limit(1))
         candidate_slot = next(
             (s for s in (slot_res.data or []) if s.get("id") != interview.get("candidateSlotId")),
             None,
@@ -430,7 +460,7 @@ class InterviewService:
                 detail="The candidate has not submitted this alternative as an available time slot",
             )
 
-        conflicts = supabase_admin.table("interviews").select("id").eq(
+        conflicts = await run_query(supabase_admin.table("interviews").select("id").eq(
             "interviewerEmail", interview["interviewerEmail"]
         ).eq("startAt", start_at.isoformat()).in_(
             "status",
@@ -439,19 +469,19 @@ class InterviewService:
                 InterviewStatus.ALTERNATIVE_TIME_SUGGESTED, InterviewStatus.RESCHEDULED,
                 InterviewStatus.CONFIRMED, InterviewStatus.SCHEDULED,
             ],
-        ).neq("id", interview_id).limit(1).execute()
+        ).neq("id", interview_id).limit(1))
         if conflicts.data:
             raise HTTPException(status_code=409, detail="Interviewer is unavailable at the suggested time")
-        proposed_conflicts = supabase_admin.table("interviews").select("id").eq(
+        proposed_conflicts = await run_query(supabase_admin.table("interviews").select("id").eq(
             "interviewerEmail", interview["interviewerEmail"]
         ).eq("proposedStartAt", start_at.isoformat()).eq(
             "status", InterviewStatus.ALTERNATIVE_TIME_SUGGESTED
-        ).neq("id", interview_id).limit(1).execute()
+        ).neq("id", interview_id).limit(1))
         if proposed_conflicts.data:
             raise HTTPException(status_code=409, detail="Interviewer already has an alternative request at the suggested time")
 
         try:
-            updated = supabase_admin.table("interviews").update({
+            updated = await run_query(supabase_admin.table("interviews").update({
                 "status": InterviewStatus.ALTERNATIVE_TIME_SUGGESTED,
                 "date": date,
                 "timeSlot": time_slot,
@@ -467,7 +497,7 @@ class InterviewService:
                 "alternativeNotes": notes,
                 "respondedById": user["id"],
                 "respondedAt": datetime.now(timezone.utc).isoformat(),
-            }).eq("id", interview_id).eq("status", interview["status"]).execute()
+            }).eq("id", interview_id).eq("status", interview["status"]))
         except Exception as exc:
             message = str(exc).lower()
             if "duplicate key" in message or "interviewer_schedule" in message:
@@ -476,7 +506,8 @@ class InterviewService:
         if not updated.data:
             raise HTTPException(status_code=409, detail="Interview request changed before the alternative was saved")
         AuditService.log(user["id"], "SUGGEST_INTERVIEW_ALTERNATIVE", ip, f"Suggested alternative for interview ID: {interview_id}")
-        InterviewService._notify_requester_interview_update(
+        run_in_background(
+            InterviewService._notify_requester_interview_update,
             interview,
             InterviewStatus.ALTERNATIVE_TIME_SUGGESTED,
             f"{date}, {time_slot} ({time_zone})" + (f". {notes}" if notes else ""),
@@ -489,13 +520,13 @@ class InterviewService:
         if not recipient:
             return
         try:
-            application = supabase_admin.table("applications").select(
+            app_res = supabase_admin.table("applications").select(
                 "candidate:candidates(user:users(fullName))"
-            ).eq("id", interview["applicationId"]).single().execute().data or {}
+            ).eq("id", interview["applicationId"]).maybe_single().execute()
+            application = (app_res.data if app_res else None) or {}
             candidate = application.get("candidate") or {}
             candidate_user = candidate.get("user") or {}
-            EmailService.send_interview_request_update_email(
-                recipient_email=recipient,
+            run_in_background(EmailService.send_interview_request_update_email, recipient_email=recipient,
                 candidate_name=candidate_user.get("fullName") or "the candidate",
                 status=status,
                 notes=notes,
@@ -508,7 +539,7 @@ class InterviewService:
     async def accept_alternative_slot(interview_id: int, user: dict, ip: Optional[str] = None) -> dict:
         if user.get("role") not in (Roles.HR, Roles.ADMIN):
             raise HTTPException(status_code=403, detail="Only HR or administrators can accept an alternative")
-        result = supabase_admin.table("interviews").select("*").eq("id", interview_id).maybe_single().execute()
+        result = await run_query(supabase_admin.table("interviews").select("*").eq("id", interview_id).maybe_single())
         interview = result.data if result else None
         if not interview:
             raise HTTPException(status_code=404, detail="Interview request not found")
@@ -521,7 +552,7 @@ class InterviewService:
         if start_at <= datetime.now(timezone.utc):
             raise HTTPException(status_code=400, detail="The suggested time has passed")
 
-        start_conflict = supabase_admin.table("interviews").select("id").eq(
+        start_conflict = await run_query(supabase_admin.table("interviews").select("id").eq(
             "interviewerEmail", interview["interviewerEmail"]
         ).eq("startAt", start_at.isoformat()).in_(
             "status",
@@ -530,24 +561,24 @@ class InterviewService:
                 InterviewStatus.RESCHEDULED, InterviewStatus.CONFIRMED,
                 InterviewStatus.SCHEDULED,
             ],
-        ).neq("id", interview_id).limit(1).execute()
-        proposed_conflict = supabase_admin.table("interviews").select("id").eq(
+        ).neq("id", interview_id).limit(1))
+        proposed_conflict = await run_query(supabase_admin.table("interviews").select("id").eq(
             "interviewerEmail", interview["interviewerEmail"]
         ).eq("proposedStartAt", start_at.isoformat()).eq(
             "status", InterviewStatus.ALTERNATIVE_TIME_SUGGESTED
-        ).neq("id", interview_id).limit(1).execute()
+        ).neq("id", interview_id).limit(1))
         if start_conflict.data or proposed_conflict.data:
             raise HTTPException(status_code=409, detail="Interviewer is no longer available at the suggested time")
 
         slot_id = interview.get("proposedCandidateSlotId")
-        slot_update = supabase_admin.table("interview_slots").update({"status": "BOOKED"}).eq(
+        slot_update = await run_query(supabase_admin.table("interview_slots").update({"status": "BOOKED"}).eq(
             "id", slot_id
-        ).eq("status", "AVAILABLE").execute()
+        ).eq("status", "AVAILABLE"))
         if not slot_update.data:
             raise HTTPException(status_code=409, detail="Candidate availability is no longer available")
 
         try:
-            updated = supabase_admin.table("interviews").update({
+            updated = await run_query(supabase_admin.table("interviews").update({
                 "candidateSlotId": slot_id,
                 "date": interview["proposedDate"],
                 "timeSlot": interview["proposedTimeSlot"],
@@ -556,39 +587,57 @@ class InterviewService:
                 "endAt": interview["proposedEndAt"],
                 "status": InterviewStatus.RESCHEDULED,
                 "confirmedAt": datetime.now(timezone.utc).isoformat(),
-            }).eq("id", interview_id).eq("status", InterviewStatus.ALTERNATIVE_TIME_SUGGESTED).execute()
+            }).eq("id", interview_id).eq("status", InterviewStatus.ALTERNATIVE_TIME_SUGGESTED))
         except Exception as exc:
-            supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
+            await run_query(supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
                 "id", slot_id
-            ).eq("status", "BOOKED").execute()
+            ).eq("status", "BOOKED"))
             message = str(exc).lower()
             if "duplicate key" in message or "interviewer_schedule" in message:
                 raise HTTPException(status_code=409, detail="Interviewer time was just booked. Select another slot") from exc
             raise
         if not updated.data:
-            supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
+            await run_query(supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
                 "id", slot_id
-            ).eq("status", "BOOKED").execute()
+            ).eq("status", "BOOKED"))
             raise HTTPException(status_code=409, detail="Alternative request changed while being accepted")
 
         old_slot_id = interview.get("candidateSlotId")
         if old_slot_id and old_slot_id != slot_id:
-            supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
+            await run_query(supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
                 "id", old_slot_id
-            ).in_("status", [InterviewStatus.PENDING_APPROVAL, "ALTERNATIVE_TIME_REQUIRED"]).execute()
+            ).in_("status", [InterviewStatus.PENDING_APPROVAL, "ALTERNATIVE_TIME_REQUIRED"]))
 
-        supabase_admin.table("applications").update({
-            "status": ApplicationStatus.INTERVIEW_SCHEDULED
-        }).eq("id", interview["applicationId"]).execute()
+        await InterviewService._mark_interview_scheduled(
+            interview["applicationId"], user["id"],
+            f"Interviewer suggested and recruiter accepted alternative for interview ID {interview_id}.",
+        )
         AuditService.log(user["id"], "ACCEPT_INTERVIEW_ALTERNATIVE", ip, f"Accepted alternative for interview ID: {interview_id}")
-        InterviewService._notify_candidate_interview_confirmed(updated.data[0])
+        run_in_background(InterviewService._notify_candidate_interview_confirmed, updated.data[0])
         return updated.data[0]
+
+    @staticmethod
+    async def _mark_interview_scheduled(application_id: int, user_id: int, notes: str) -> None:
+        app_res = await run_query(
+            supabase_admin.table("applications").select("status").eq("id", application_id).maybe_single()
+        )
+        previous_status = (app_res.data or {}).get("status", ApplicationStatus.SHORTLISTED)
+        await run_query(supabase_admin.table("applications").update({
+            "status": ApplicationStatus.INTERVIEW_SCHEDULED
+        }).eq("id", application_id))
+        await run_query(supabase_admin.table("candidate_status_logs").insert({
+            "applicationId": application_id,
+            "previousStatus": previous_status,
+            "newStatus": ApplicationStatus.INTERVIEW_SCHEDULED,
+            "changedById": user_id,
+            "notes": notes,
+        }))
 
     @staticmethod
     async def confirm_accepted_interview(interview_id: int, user: dict, ip: Optional[str] = None) -> dict:
         if user.get("role") not in (Roles.HR, Roles.ADMIN):
             raise HTTPException(status_code=403, detail="Only HR or administrators can confirm interviews")
-        result = supabase_admin.table("interviews").select("*").eq("id", interview_id).maybe_single().execute()
+        result = await run_query(supabase_admin.table("interviews").select("*").eq("id", interview_id).maybe_single())
         interview = result.data if result else None
         if not interview:
             raise HTTPException(status_code=404, detail="Interview request not found")
@@ -599,49 +648,28 @@ class InterviewService:
         if interview.get("startAt") and _parse_utc(interview["startAt"]) <= datetime.now(timezone.utc):
             raise HTTPException(status_code=409, detail="This interview time has started or passed and cannot be confirmed")
 
-        updated = supabase_admin.table("interviews").update({
+        updated = await run_query(supabase_admin.table("interviews").update({
             "status": InterviewStatus.CONFIRMED,
             "confirmedAt": datetime.now(timezone.utc).isoformat(),
-        }).eq("id", interview_id).eq("status", InterviewStatus.ACCEPTED).execute()
+        }).eq("id", interview_id).eq("status", InterviewStatus.ACCEPTED))
         if not updated.data:
             raise HTTPException(status_code=409, detail="Interview status changed before confirmation")
 
-        app_res = supabase_admin.table("applications").select("status").eq(
-            "id", interview["applicationId"]
-        ).single().execute()
-        previous_status = (app_res.data or {}).get("status", ApplicationStatus.SHORTLISTED)
-        application_res = supabase_admin.table("applications").select("status").eq(
-            "id", interview["applicationId"]
-        ).single().execute()
-        previous_status = (application_res.data or {}).get("status", ApplicationStatus.SHORTLISTED)
-        supabase_admin.table("applications").update({
-            "status": ApplicationStatus.INTERVIEW_SCHEDULED
-        }).eq("id", interview["applicationId"]).execute()
-        supabase_admin.table("candidate_status_logs").insert({
-            "applicationId": interview["applicationId"],
-            "previousStatus": previous_status,
-            "newStatus": ApplicationStatus.INTERVIEW_SCHEDULED,
-            "changedById": user["id"],
-            "notes": f"Interviewer suggested and recruiter accepted alternative for interview ID {interview_id}.",
-        }).execute()
-        supabase_admin.table("candidate_status_logs").insert({
-            "applicationId": interview["applicationId"],
-            "previousStatus": previous_status,
-            "newStatus": ApplicationStatus.INTERVIEW_SCHEDULED,
-            "changedById": user["id"],
-            "notes": f"Interviewer approved and recruiter confirmed interview ID {interview_id}.",
-        }).execute()
+        await InterviewService._mark_interview_scheduled(
+            interview["applicationId"], user["id"],
+            f"Interviewer approved and recruiter confirmed interview ID {interview_id}.",
+        )
         AuditService.log(user["id"], "CONFIRM_INTERVIEW", ip, f"Confirmed interview ID: {interview_id}")
-        InterviewService._notify_candidate_interview_confirmed(updated.data[0])
+        run_in_background(InterviewService._notify_candidate_interview_confirmed, updated.data[0])
         return updated.data[0]
 
     @staticmethod
     async def cancel_interview(interview_id: int, user: dict, ip: Optional[str] = None) -> dict:
         if user.get("role") not in (Roles.HR, Roles.ADMIN):
             raise HTTPException(status_code=403, detail="Only HR or administrators can cancel interviews")
-        result = supabase_admin.table("interviews").select("*").eq(
+        result = await run_query(supabase_admin.table("interviews").select("*").eq(
             "id", interview_id
-        ).maybe_single().execute()
+        ).maybe_single())
         interview = result.data if result else None
         if not interview:
             raise HTTPException(status_code=404, detail="Interview request not found")
@@ -655,53 +683,45 @@ class InterviewService:
         ]
         if interview.get("status") not in cancellable_statuses:
             raise HTTPException(status_code=409, detail="This interview can no longer be cancelled")
-        updated = supabase_admin.table("interviews").update({
+        updated = await run_query(supabase_admin.table("interviews").update({
             "status": InterviewStatus.CANCELLED,
             "respondedById": user["id"],
             "respondedAt": datetime.now(timezone.utc).isoformat(),
-        }).eq("id", interview_id).in_("status", cancellable_statuses).execute()
+        }).eq("id", interview_id).in_("status", cancellable_statuses))
         if not updated.data:
             raise HTTPException(status_code=409, detail="Interview status changed before cancellation")
 
         slot_id = interview.get("candidateSlotId")
         if slot_id:
-            supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
+            await run_query(supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
                 "id", slot_id
-            ).in_("status", [InterviewStatus.PENDING_APPROVAL, "ALTERNATIVE_TIME_REQUIRED", "BOOKED"]).execute()
+            ).in_("status", [InterviewStatus.PENDING_APPROVAL, "ALTERNATIVE_TIME_REQUIRED", "BOOKED"]))
 
-        app_res = supabase_admin.table("applications").select(
+        app_res = await run_query(supabase_admin.table("applications").select(
             "status, candidate:candidates(user:users(fullName, email)), job:jobs(title)"
-        ).eq("id", interview["applicationId"]).single().execute()
+        ).eq("id", interview["applicationId"]).maybe_single())
         application = app_res.data or {}
         candidate = application.get("candidate") or {}
         candidate_user = candidate.get("user") or {}
         job = application.get("job") or {}
         if candidate_user.get("email"):
-            try:
-                EmailService.send_interview_cancellation_email(
-                    candidate_user["email"],
-                    candidate_user.get("fullName", "Candidate"),
-                    job.get("title", "Position"),
-                    interview["date"],
-                    interview["timeSlot"],
-                )
-            except Exception:
-                logger.exception("Interview cancelled, but candidate notification failed")
+            run_in_background(EmailService.send_interview_cancellation_email, candidate_user["email"],
+                candidate_user.get("fullName", "Candidate"),
+                job.get("title", "Position"),
+                interview["date"],
+                interview["timeSlot"],
+            )
         interviewer_email = interview.get("interviewerEmail")
         if interviewer_email and interviewer_email.lower() != (candidate_user.get("email") or "").lower():
-            try:
-                EmailService.send_interview_cancellation_email(
-                    interviewer_email,
-                    candidate_user.get("fullName", "Candidate"),
-                    job.get("title", "Position"),
-                    interview["date"],
-                    interview["timeSlot"],
-                )
-            except Exception:
-                logger.exception("Interview cancelled, but interviewer notification failed")
+            run_in_background(EmailService.send_interview_cancellation_email, interviewer_email,
+                candidate_user.get("fullName", "Candidate"),
+                job.get("title", "Position"),
+                interview["date"],
+                interview["timeSlot"],
+            )
 
         if application.get("status") == ApplicationStatus.INTERVIEW_SCHEDULED:
-            remaining = supabase_admin.table("interviews").select("id").eq(
+            remaining = await run_query(supabase_admin.table("interviews").select("id").eq(
                 "applicationId", interview["applicationId"]
             ).neq("id", interview_id).in_(
                 "status", [
@@ -709,102 +729,92 @@ class InterviewService:
                     InterviewStatus.ALTERNATIVE_TIME_SUGGESTED, InterviewStatus.RESCHEDULED,
                     InterviewStatus.CONFIRMED, InterviewStatus.SCHEDULED,
                 ]
-            ).limit(1).execute()
+            ).limit(1))
             if not remaining.data:
-                supabase_admin.table("applications").update({
+                await run_query(supabase_admin.table("applications").update({
                     "status": ApplicationStatus.SHORTLISTED
-                }).eq("id", interview["applicationId"]).execute()
-                supabase_admin.table("candidate_status_logs").insert({
+                }).eq("id", interview["applicationId"]))
+                await run_query(supabase_admin.table("candidate_status_logs").insert({
                     "applicationId": interview["applicationId"],
                     "previousStatus": ApplicationStatus.INTERVIEW_SCHEDULED,
                     "newStatus": ApplicationStatus.SHORTLISTED,
                     "changedById": user["id"],
                     "notes": f"Interview ID {interview_id} was cancelled; application returned to Shortlisted.",
-                }).execute()
+                }))
         AuditService.log(user["id"], "CANCEL_INTERVIEW", ip, f"Cancelled interview ID: {interview_id}")
         return updated.data[0]
 
     @staticmethod
     def _notify_candidate_interview_confirmed(interview: dict) -> None:
         app_res = supabase_admin.table("applications").select(
-            "candidate:candidates(user:users(*)), job:jobs(*)"
-        ).eq("id", interview["applicationId"]).single().execute()
-        application = app_res.data or {}
+            "candidate:candidates(user:users(id, fullName, email, phoneNumber)), job:jobs(*)"
+        ).eq("id", interview["applicationId"]).maybe_single().execute()
+        application = (app_res.data if app_res else None) or {}
         candidate_user = (application.get("candidate") or {}).get("user") or {}
         if candidate_user.get("email"):
-            try:
-                EmailService.send_interview_scheduled_email(
-                    candidate_user.get("fullName", "Candidate"),
-                    candidate_user["email"],
-                    (application.get("job") or {}).get("title", "Position"),
-                    interview["date"],
-                    interview["timeSlot"],
-                    interview["interviewerName"],
-                    interview["meetingLink"],
-                    interview.get("timeZone", ""),
-                )
-            except Exception:
-                logger.exception("Interview was confirmed but candidate notification failed")
+            run_in_background(EmailService.send_interview_scheduled_email, candidate_user.get("fullName", "Candidate"),
+                candidate_user["email"],
+                (application.get("job") or {}).get("title", "Position"),
+                interview["date"],
+                interview["timeSlot"],
+                interview["interviewerName"],
+                interview["meetingLink"],
+                interview.get("timeZone", ""),
+            )
 
     @staticmethod
     async def get_audit_logs() -> List[dict]:
-        res = supabase_admin.table("audit_logs").select("*, user:users(email, fullName)").order("timestamp", desc=True).execute()
+        res = await run_query(supabase_admin.table("audit_logs").select("*, user:users(email, fullName)").order("timestamp", desc=True).limit(AUDIT_LOG_LIMIT))
         return res.data or []
 
     @staticmethod
     async def get_dashboard_metrics() -> dict:
-        jobs_res = supabase_admin.table("jobs").select("id, status").execute()
-        jobs = jobs_res.data or []
-        total_jobs = len(jobs)
-        active_jobs = sum(1 for j in jobs if j.get("status") == JobStatus.OPEN)
+        def count(table: str):
+            return supabase_admin.table(table).select("id", count="exact").limit(1)
 
-        cand_res = supabase_admin.table("candidates").select("id").execute()
-        total_candidates = len(cand_res.data or [])
-
-        apps_res = supabase_admin.table("applications").select("status").execute()
-        apps = apps_res.data or []
-        new_apps = sum(1 for a in apps if a.get("status") == ApplicationStatus.APPLIED)
-        shortlisted = sum(1 for a in apps if a.get("status") == ApplicationStatus.SHORTLISTED)
-        rejected = sum(1 for a in apps if a.get("status") == ApplicationStatus.REJECTED)
-
-        int_res = supabase_admin.table("interviews").select("id").in_(
-            "status", [
+        jobs, open_jobs, candidates, interviews, applications = await asyncio.gather(
+            run_query(count("jobs")),
+            run_query(count("jobs").eq("status", JobStatus.OPEN)),
+            run_query(count("candidates")),
+            run_query(count("interviews").in_("status", [
                 InterviewStatus.SCHEDULED, InterviewStatus.ACCEPTED,
                 InterviewStatus.CONFIRMED, InterviewStatus.RESCHEDULED,
-            ]
-        ).execute()
-        scheduled_interviews = len(int_res.data or [])
-
-        status_counts = {}
-        for a in apps:
-            st = a.get("status", "UNKNOWN")
-            status_counts[st] = status_counts.get(st, 0) + 1
+            ])),
+            fetch_all(lambda: supabase_admin.table("applications").select("id, status").order("id")),
+        )
+        status_counts = Counter(application.get("status") or "UNKNOWN" for application in applications)
 
         status_distribution = [{"status": k, "count": v} for k, v in status_counts.items()]
 
         return {
             "metrics": {
-                "totalJobs": total_jobs,
-                "activeJobs": active_jobs,
-                "totalCandidates": total_candidates,
-                "newApplications": new_apps,
-                "shortlisted": shortlisted,
-                "rejected": rejected,
-                "scheduledInterviews": scheduled_interviews
+                "totalJobs": jobs.count or 0,
+                "activeJobs": open_jobs.count or 0,
+                "totalCandidates": candidates.count or 0,
+                "newApplications": status_counts[ApplicationStatus.APPLIED],
+                "shortlisted": status_counts[ApplicationStatus.SHORTLISTED],
+                "rejected": status_counts[ApplicationStatus.REJECTED],
+                "scheduledInterviews": interviews.count or 0
             },
             "statusDistribution": status_distribution
         }
 
     @staticmethod
     async def auto_update_past_interviews():
+        """Close interviews whose time has passed. Runs at most once a minute, not on every page load."""
+        global _next_status_refresh
+        if time.monotonic() < _next_status_refresh:
+            return
+        _next_status_refresh = time.monotonic() + STATUS_REFRESH_SECONDS
+
         active_statuses = [
             InterviewStatus.PENDING_APPROVAL, InterviewStatus.UNAVAILABLE, InterviewStatus.ACCEPTED,
             InterviewStatus.ALTERNATIVE_TIME_SUGGESTED, InterviewStatus.RESCHEDULED,
-            InterviewStatus.CONFIRMED, InterviewStatus.SCHEDULED,
+            InterviewStatus.CONFIRMED, InterviewStatus.SCHEDULED, InterviewStatus.IN_PROGRESS,
         ]
-        res = supabase_admin.table("interviews").select(
-            "id, date, timeSlot, timeZone, startAt, endAt, proposedStartAt, proposedEndAt, status, candidateSlotId"
-        ).in_("status", active_statuses).execute()
+        res = await run_query(supabase_admin.table("interviews").select(
+            "id, applicationId, requestedById, venue, date, timeSlot, timeZone, startAt, endAt, proposedStartAt, proposedEndAt, status, candidateSlotId"
+        ).in_("status", active_statuses))
         now = datetime.now(timezone.utc)
         for interview in res.data or []:
             is_awaiting_approval = interview["status"] in (
@@ -842,39 +852,54 @@ class InterviewService:
             if is_awaiting_approval and start_at <= now:
                 slot_id = interview.get("candidateSlotId")
                 if slot_id:
-                    slot_result = supabase_admin.table("interview_slots").select("status").eq(
+                    slot_result = await run_query(supabase_admin.table("interview_slots").select("status").eq(
                         "id", slot_id
-                    ).maybe_single().execute()
+                    ).maybe_single())
                     slot_status = (slot_result.data or {}).get("status")
                     if slot_status in (InterviewStatus.PENDING_APPROVAL, "ALTERNATIVE_TIME_REQUIRED"):
-                        supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
+                        await run_query(supabase_admin.table("interview_slots").update({"status": "AVAILABLE"}).eq(
                             "id", slot_id
-                        ).eq("status", slot_status).execute()
+                        ).eq("status", slot_status))
                 if interview["status"] != InterviewStatus.UNAVAILABLE:
-                    supabase_admin.table("interviews").update({
+                    await run_query(supabase_admin.table("interviews").update({
                         "status": InterviewStatus.UNAVAILABLE,
                         "availabilityNote": "The requested time passed before the interview was approved.",
-                    }).eq("id", interview["id"]).eq("status", interview["status"]).execute()
+                    }).eq("id", interview["id"]).eq("status", interview["status"]))
+            elif interview["status"] == InterviewStatus.IN_PROGRESS:
+                if end_at + SESSION_GRACE <= now:
+                    await InterviewService._close_abandoned_session(interview)
             elif not is_awaiting_approval and end_at <= now:
-                supabase_admin.table("interviews").update({
+                await run_query(supabase_admin.table("interviews").update({
                     "status": InterviewStatus.NOT_ATTENDED
-                }).eq("id", interview["id"]).eq("status", interview["status"]).execute()
+                }).eq("id", interview["id"]).eq("status", interview["status"]))
+
+    @staticmethod
+    async def _close_abandoned_session(interview: dict) -> None:
+        """The candidate left mid-interview: keep and evaluate what they answered, otherwise mark it missed."""
+        answered = bool(_load_json(interview.get("venue")).get("answers"))
+        closed = await run_query(supabase_admin.table("interviews").update({
+            "status": InterviewStatus.COMPLETED if answered else InterviewStatus.NOT_ATTENDED
+        }).eq("id", interview["id"]).eq("status", InterviewStatus.IN_PROGRESS))
+        if answered and closed.data:
+            await InterviewService.evaluate_interview(
+                application_id=interview["applicationId"], ip=None, hr_user_id=interview.get("requestedById") or 0
+            )
 
     @staticmethod
     async def get_scheduled_interviews() -> List[dict]:
         await InterviewService.auto_update_past_interviews()
-        res = supabase_admin.table("interviews").select("""
+        res = await run_query(supabase_admin.table("interviews").select("""
             *,
             application:applications(
               status,
               candidate:candidates(
                 id,
-                user:users(*)
+                user:users(id, fullName, email, phoneNumber)
               ),
               job:jobs(*)
             )
-        """).order("date").execute()
-        return res.data or []
+        """).order("date"))
+        return [_without_internal_data(interview) for interview in res.data or []]
 
     @staticmethod
     async def send_interview_reminder(
@@ -890,15 +915,15 @@ class InterviewService:
         hr_user_id: int,
         ip: Optional[str] = None
     ) -> dict:
-        int_res = supabase_admin.table("interviews").select("""
+        int_res = await run_query(supabase_admin.table("interviews").select("""
             *,
             application:applications(
               candidate:candidates(
-                user:users(*)
+                user:users(id, fullName, email, phoneNumber)
               ),
               job:jobs(*)
             )
-        """).eq("id", interview_id).single().execute()
+        """).eq("id", interview_id).maybe_single())
         interview = int_res.data
         if not interview:
             raise HTTPException(status_code=404, detail="Interview not found")
@@ -921,10 +946,17 @@ class InterviewService:
             update_data["venue"] = venue
         elif venue is not None:
             update_data["venue"] = venue
-        if additional_instructions is not None:
+        # After the interview these columns hold the AI evaluation and the transcript. Never overwrite or email them.
+        has_report = bool(_load_json(interview.get("additionalInstructions")))
+        has_session = bool(_load_json(interview.get("venue")))
+        saved_instructions = "" if has_report else (interview.get("additionalInstructions") or "")
+        saved_venue = "" if has_session else (interview.get("venue") or "")
+        if has_session:
+            update_data.pop("venue", None)
+        if additional_instructions is not None and not has_report:
             update_data["additionalInstructions"] = additional_instructions
 
-        supabase_admin.table("interviews").update(update_data).eq("id", interview_id).execute()
+        await run_query(supabase_admin.table("interviews").update(update_data).eq("id", interview_id))
 
         cand_user = interview.get("application", {}).get("candidate", {}).get("user", {})
         cand_name = cand_user.get("fullName", "Candidate")
@@ -934,39 +966,37 @@ class InterviewService:
         final_date = date or interview.get("date", "")
         final_time = time_slot or interview.get("timeSlot", "")
         final_mode = interview_mode or interview.get("interviewMode", InterviewMode.ONLINE)
-        final_loc = (final_mode == InterviewMode.ONLINE and (meeting_link or interview.get("meetingLink"))) or (venue or interview.get("venue", "")) or ""
+        final_loc = (final_mode == InterviewMode.ONLINE and (meeting_link or interview.get("meetingLink"))) or (venue or saved_venue) or ""
 
-        status_str = "SENT"
-        try:
-            EmailService.send_interview_reminder_email(
-                candidate_name=cand_name,
-                recipient_email=cand_email,
-                job_title=job_title,
-                date=final_date,
-                time_slot=final_time,
-                interview_mode=final_mode,
-                meeting_link_or_venue=final_loc,
-                additional_instructions=additional_instructions or interview.get("additionalInstructions", ""),
-                custom_message=custom_message or "",
-                time_zone=interview.get("timeZone", "UTC"),
-            )
-        except Exception as e:
-            logger.error(f"Failed to dispatch reminder email: {e}")
-            status_str = "FAILED"
+        # Sent before responding: HR needs to know whether this email really went out.
+        sent = await asyncio.to_thread(
+            EmailService.send_interview_reminder_email,
+            candidate_name=cand_name,
+            recipient_email=cand_email,
+            job_title=job_title,
+            date=final_date,
+            time_slot=final_time,
+            interview_mode=final_mode,
+            meeting_link_or_venue=final_loc,
+            additional_instructions=additional_instructions or saved_instructions,
+            custom_message=custom_message or "",
+            time_zone=interview.get("timeZone", "UTC"),
+        )
+        status_str = "SENT" if sent else "FAILED"
 
-        log_res = supabase_admin.table("reminder_logs").insert({
+        log_res = await run_query(supabase_admin.table("reminder_logs").insert({
             "interviewId": interview_id,
             "message": custom_message or f"Reminder for {job_title} interview.",
             "sentBy": hr_user_id,
             "status": status_str
-        }).execute()
+        }))
 
-        AuditService.log(hr_user_id, "SEND_INTERVIEW_REMINDER", ip, f"Sent reminder for interview ID: {interview_id}")
+        AuditService.log(hr_user_id, "SEND_INTERVIEW_REMINDER", ip, f"Reminder for interview ID {interview_id}: {status_str}")
         return log_res.data[0] if log_res.data else {}
 
     @staticmethod
     async def get_reminder_logs(interview_id: int) -> List[dict]:
-        res = supabase_admin.table("reminder_logs").select("*, sender:users(fullName)").eq("interviewId", interview_id).order("sentAt", desc=True).execute()
+        res = await run_query(supabase_admin.table("reminder_logs").select("*, sender:users(fullName)").eq("interviewId", interview_id).order("sentAt", desc=True))
         return res.data or []
 
     @staticmethod
@@ -975,8 +1005,8 @@ class InterviewService:
             return
         res = supabase_admin.table("applications").select(
             "id, candidate:candidates(userId)"
-        ).eq("id", application_id).single().execute()
-        app = res.data
+        ).eq("id", application_id).maybe_single().execute()
+        app = res.data if res else None
         if not app:
             raise HTTPException(status_code=404, detail="Application not found")
         owner_id = (app.get("candidate") or {}).get("userId")
@@ -985,30 +1015,34 @@ class InterviewService:
 
     @staticmethod
     async def get_interview_session(application_id: int, greeting: Optional[str] = None, start_session: Optional[str] = None, user_id: Optional[int] = None) -> dict:
-        InterviewService._verify_application_owner(application_id, user_id)
+        await asyncio.to_thread(InterviewService._verify_application_owner, application_id, user_id)
         await InterviewService.auto_update_past_interviews()
 
-        app_res = supabase_admin.table("applications").select("""
+        app_res = await run_query(supabase_admin.table("applications").select("""
             *,
             candidate:candidates(*, resumes(*), skillRatings:skill_ratings(*, skill:skills(*))),
             job:jobs(*)
-        """).eq("id", application_id).single().execute()
+        """).eq("id", application_id).maybe_single())
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Application not found")
 
-        int_res = supabase_admin.table("interviews").select("*").eq(
+        int_res = await run_query(supabase_admin.table("interviews").select("*").eq(
             "applicationId", application_id
         ).in_("status", [
             InterviewStatus.SCHEDULED, InterviewStatus.CONFIRMED, InterviewStatus.RESCHEDULED,
             InterviewStatus.IN_PROGRESS, InterviewStatus.COMPLETED, InterviewStatus.NOT_ATTENDED,
             InterviewStatus.CANCELLED,
-        ]).order("id", desc=True).limit(1).maybe_single().execute()
+        ]).order("id", desc=True).limit(1).maybe_single())
         interview = int_res.data if int_res else None
         if not interview:
             raise HTTPException(status_code=404, detail="No scheduled interview found for this application")
 
-        # Time window check
+        st = interview.get("status")
+        if st in (InterviewStatus.COMPLETED, InterviewStatus.NOT_ATTENDED, InterviewStatus.CANCELLED):
+            return {"interviewId": interview["id"], "status": st}
+
+        # Time window check. A session already in progress may run over the end of its slot.
         try:
             if interview.get("startAt") and interview.get("endAt"):
                 start_dt = _parse_utc(interview["startAt"])
@@ -1029,16 +1063,12 @@ class InterviewService:
 
             if now < start_dt:
                 raise HTTPException(status_code=403, detail=f"This interview is scheduled for {interview['date']} at {interview['timeSlot']}. Not accessible yet.")
-            if now > end_dt:
+            if now > end_dt + (SESSION_GRACE if st == InterviewStatus.IN_PROGRESS else timedelta(0)):
                 raise HTTPException(status_code=403, detail="The scheduled time slot for this interview has passed.")
         except HTTPException:
             raise
         except Exception as err:
             logger.warning(f"Time validation check error: {err}")
-
-        st = interview.get("status")
-        if st in (InterviewStatus.COMPLETED, "NOT_ATTENDED", InterviewStatus.CANCELLED):
-            return {"interviewId": interview["id"], "status": st}
 
         scheduled_statuses = (
             InterviewStatus.SCHEDULED, InterviewStatus.CONFIRMED, InterviewStatus.RESCHEDULED
@@ -1052,16 +1082,10 @@ class InterviewService:
             }
 
         if st in scheduled_statuses and start_session == "true":
-            supabase_admin.table("interviews").update({"status": InterviewStatus.IN_PROGRESS}).eq("id", interview["id"]).execute()
+            await run_query(supabase_admin.table("interviews").update({"status": InterviewStatus.IN_PROGRESS}).eq("id", interview["id"]))
             interview["status"] = InterviewStatus.IN_PROGRESS
 
-        session_data = {}
-        venue = interview.get("venue")
-        if venue:
-            try:
-                session_data = json.loads(venue)
-            except Exception:
-                session_data = {}
+        session_data = _load_json(interview.get("venue"))
 
         if not session_data.get("questions"):
             cand = application.get("candidate", {})
@@ -1082,7 +1106,7 @@ class InterviewService:
                 job_description=application.get("job", {}).get("description", ""),
                 cv_text=cv_text,
                 skills_with_ratings=skills_with_ratings,
-                round1_score=application.get("score", 0),
+                round1_score=application.get("score") or 0,
                 history=[],
                 time_greeting=greeting or "Hello"
             )
@@ -1091,7 +1115,7 @@ class InterviewService:
                 "questions": [next_q_obj["nextQuestion"]],
                 "answers": []
             }
-            supabase_admin.table("interviews").update({"venue": json.dumps(session_data)}).eq("id", interview["id"]).execute()
+            await run_query(supabase_admin.table("interviews").update({"venue": json.dumps(session_data)}).eq("id", interview["id"]))
 
         return {
             "interviewId": interview["id"],
@@ -1102,29 +1126,24 @@ class InterviewService:
 
     @staticmethod
     async def generate_next_question(application_id: int, answers: List[Any], time_greeting: Optional[str] = "Hello", user_id: Optional[int] = None) -> dict:
-        InterviewService._verify_application_owner(application_id, user_id)
-        app_res = supabase_admin.table("applications").select("""
+        await asyncio.to_thread(InterviewService._verify_application_owner, application_id, user_id)
+        app_res = await run_query(supabase_admin.table("applications").select("""
             *,
             candidate:candidates(*, resumes(*), skillRatings:skill_ratings(*, skill:skills(*))),
             job:jobs(*)
-        """).eq("id", application_id).single().execute()
+        """).eq("id", application_id).maybe_single())
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Application not found")
 
-        int_res = supabase_admin.table("interviews").select("*").eq("applicationId", application_id).in_(
+        int_res = await run_query(supabase_admin.table("interviews").select("*").eq("applicationId", application_id).in_(
             "status", [InterviewStatus.SCHEDULED, InterviewStatus.CONFIRMED, InterviewStatus.RESCHEDULED, InterviewStatus.IN_PROGRESS]
-        ).order("id", desc=True).limit(1).maybe_single().execute()
+        ).order("id", desc=True).limit(1).maybe_single())
         interview = int_res.data if int_res else None
         if not interview:
             raise HTTPException(status_code=404, detail="No active scheduled interview found")
 
-        session_data = {}
-        if interview.get("venue"):
-            try:
-                session_data = json.loads(interview["venue"])
-            except Exception:
-                session_data = {}
+        session_data = _load_json(interview.get("venue"))
 
         cand = application.get("candidate", {})
         resumes = cand.get("resumes", [])
@@ -1142,7 +1161,7 @@ class InterviewService:
         history = []
         questions_list = session_data.get("questions", [])
         for idx, ans in enumerate(answers):
-            q_text = questions_list[idx] if idx < len(questions_list) else ans.get("questionText", "")
+            q_text = questions_list[idx] if idx < len(questions_list) else str(ans.get("questionText") or "")
             history.append({
                 "questionText": q_text,
                 "answerText": ans.get("answerText", "") if isinstance(ans, dict) else ""
@@ -1153,7 +1172,7 @@ class InterviewService:
             job_description=application.get("job", {}).get("description", ""),
             cv_text=cv_text,
             skills_with_ratings=skills_with_ratings,
-            round1_score=application.get("score", 0),
+            round1_score=application.get("score") or 0,
             history=history,
             time_greeting=time_greeting or "Hello"
         )
@@ -1163,7 +1182,7 @@ class InterviewService:
             if result["nextQuestion"] not in session_data.setdefault("questions", []):
                 session_data["questions"].append(result["nextQuestion"])
 
-        supabase_admin.table("interviews").update({"venue": json.dumps(session_data)}).eq("id", interview["id"]).execute()
+        await run_query(supabase_admin.table("interviews").update({"venue": json.dumps(session_data)}).eq("id", interview["id"]))
 
         return {
             "acknowledgement": result.get("acknowledgement", ""),
@@ -1173,60 +1192,65 @@ class InterviewService:
 
     @staticmethod
     async def submit_interview_answers(application_id: int, answers: List[Any], user_id: Optional[int] = None) -> dict:
-        InterviewService._verify_application_owner(application_id, user_id)
-        int_res = supabase_admin.table("interviews").select("*").eq("applicationId", application_id).in_(
+        await asyncio.to_thread(InterviewService._verify_application_owner, application_id, user_id)
+        int_res = await run_query(supabase_admin.table("interviews").select("*").eq("applicationId", application_id).in_(
             "status", [InterviewStatus.SCHEDULED, InterviewStatus.CONFIRMED, InterviewStatus.RESCHEDULED, InterviewStatus.IN_PROGRESS]
-        ).order("id", desc=True).limit(1).maybe_single().execute()
+        ).order("id", desc=True).limit(1).maybe_single())
         interview = int_res.data if int_res else None
         if not interview:
             raise HTTPException(status_code=404, detail="No active interview found")
 
-        session_data = {}
-        if interview.get("venue"):
-            try:
-                session_data = json.loads(interview["venue"])
-            except Exception:
-                session_data = {}
+        session_data = _load_json(interview.get("venue"))
 
         session_data["answers"] = answers
-        supabase_admin.table("interviews").update({
+        await run_query(supabase_admin.table("interviews").update({
             "venue": json.dumps(session_data),
             "status": InterviewStatus.COMPLETED
-        }).eq("id", interview["id"]).execute()
+        }).eq("id", interview["id"]))
 
         return {"message": "Answers submitted successfully"}
 
     @staticmethod
     async def evaluate_interview(application_id: int, ip: Optional[str], hr_user_id: int, user_id: Optional[int] = None) -> dict:
-        InterviewService._verify_application_owner(application_id, user_id)
-        app_res = supabase_admin.table("applications").select("""
+        await asyncio.to_thread(InterviewService._verify_application_owner, application_id, user_id)
+        app_res = await run_query(supabase_admin.table("applications").select("""
             *,
             candidate:candidates(*, resumes(*), skillRatings:skill_ratings(*, skill:skills(*))),
             job:jobs(*)
-        """).eq("id", application_id).single().execute()
+        """).eq("id", application_id).maybe_single())
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Application not found")
 
-        int_res = supabase_admin.table("interviews").select("*").eq("applicationId", application_id).eq("status", InterviewStatus.COMPLETED).order("id", desc=True).limit(1).maybe_single().execute()
+        int_res = await run_query(supabase_admin.table("interviews").select("*").eq("applicationId", application_id).eq("status", InterviewStatus.COMPLETED).order("id", desc=True).limit(1).maybe_single())
         interview = int_res.data if int_res else None
         if not interview:
             raise HTTPException(status_code=404, detail="Completed interview record not found")
 
         prev_status = application.get("status", ApplicationStatus.APPLIED)
-        supabase_admin.table("applications").update({"status": ApplicationStatus.HR_REVIEW}).eq("id", application_id).execute()
+        already_evaluated = bool(_load_json(interview.get("additionalInstructions")))
+        if already_evaluated or prev_status in (
+            ApplicationStatus.SELECTED, ApplicationStatus.REJECTED, ApplicationStatus.HIRED
+        ):
+            # Repeating this call must not reopen an application HR has already decided on.
+            return {
+                "message": "This interview has already been submitted.",
+                "status": prev_status,
+                "recommendation": "REVIEW"
+            }
+        await run_query(supabase_admin.table("applications").update({"status": ApplicationStatus.HR_REVIEW}).eq("id", application_id))
 
-        supabase_admin.table("candidate_status_logs").insert({
+        await run_query(supabase_admin.table("candidate_status_logs").insert({
             "applicationId": application_id,
             "previousStatus": prev_status,
             "newStatus": ApplicationStatus.HR_REVIEW,
             "changedById": hr_user_id,
             "notes": "Round 2 Video Interview completed. Status set to HR Review. Background AI evaluation started."
-        }).execute()
+        }))
 
-        AuditService.log(hr_user_id, "EVALUATE_INTERVIEW", ip, f"Submitted video interview for application ID: {application_id}")
+        AuditService.log(hr_user_id or None, "EVALUATE_INTERVIEW", ip, f"Submitted video interview for application ID: {application_id}")
 
-        asyncio.create_task(InterviewService._process_video_interview_evaluation_async(
+        spawn(InterviewService._process_video_interview_evaluation_async(
             interview_id=interview["id"],
             application=application,
             interview=interview
@@ -1241,12 +1265,7 @@ class InterviewService:
     @staticmethod
     async def _process_video_interview_evaluation_async(interview_id: int, application: dict, interview: dict):
         logger.info(f"[BACKGROUND] Starting video interview evaluation for Interview ID {interview_id}...")
-        session_data = {}
-        if interview.get("venue"):
-            try:
-                session_data = json.loads(interview["venue"])
-            except Exception:
-                session_data = {}
+        session_data = _load_json(interview.get("venue"))
 
         cand = application.get("candidate", {})
         resumes = cand.get("resumes", [])
@@ -1255,7 +1274,7 @@ class InterviewService:
             pd = resumes[0].get("parsedData")
             cv_text = json.dumps(pd) if isinstance(pd, dict) else str(pd or "")
 
-        round1_score = application.get("score", 0)
+        round1_score = application.get("score") or 0
         responses = session_data.get("answers", [])
 
         try:
@@ -1266,9 +1285,9 @@ class InterviewService:
                 round1_score=round1_score,
                 responses=responses
             )
-            supabase_admin.table("interviews").update({
+            await run_query(supabase_admin.table("interviews").update({
                 "additionalInstructions": json.dumps(report)
-            }).eq("id", interview_id).execute()
+            }).eq("id", interview_id))
             logger.info(f"[BACKGROUND] Video interview {interview_id} evaluated successfully.")
         except Exception as err:
             logger.error(f"[BACKGROUND] Video evaluation failed: {err}")
@@ -1278,21 +1297,21 @@ class InterviewService:
         if status not in (ApplicationStatus.SELECTED, ApplicationStatus.REJECTED):
             raise HTTPException(status_code=400, detail="Invalid decision status. Must be SELECTED or REJECTED.")
 
-        app_res = supabase_admin.table("applications").select("*, candidate:candidates(user:users(*)), job:jobs(*)").eq("id", application_id).single().execute()
+        app_res = await run_query(supabase_admin.table("applications").select("*, candidate:candidates(user:users(id, fullName, email, phoneNumber)), job:jobs(*)").eq("id", application_id).maybe_single())
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Application not found")
 
         prev_status = application.get("status", ApplicationStatus.APPLIED)
-        supabase_admin.table("applications").update({"status": status}).eq("id", application_id).execute()
+        await run_query(supabase_admin.table("applications").update({"status": status}).eq("id", application_id))
 
-        supabase_admin.table("candidate_status_logs").insert({
+        await run_query(supabase_admin.table("candidate_status_logs").insert({
             "applicationId": application_id,
             "previousStatus": prev_status,
             "newStatus": status,
             "changedById": hr_user_id,
             "notes": f"Final HR Decision: Candidate has been {status.lower()}."
-        }).execute()
+        }))
 
         cand_user = application.get("candidate", {}).get("user", {}) if isinstance(application.get("candidate"), dict) else {}
         cand_name = cand_user.get("fullName", "Candidate")
@@ -1300,13 +1319,10 @@ class InterviewService:
         job_title = application.get("job", {}).get("title", "Position")
 
         if cand_email:
-            try:
-                if status == ApplicationStatus.SELECTED:
-                    EmailService.send_selection_email(cand_name, cand_email, job_title)
-                else:
-                    EmailService.send_rejection_email(cand_name, cand_email, job_title)
-            except Exception as e:
-                logger.error(f"Failed to send final decision email: {e}")
+            if status == ApplicationStatus.SELECTED:
+                run_in_background(EmailService.send_selection_email, cand_name, cand_email, job_title)
+            else:
+                run_in_background(EmailService.send_rejection_email, cand_name, cand_email, job_title)
 
         AuditService.log(hr_user_id, "FINAL_DECISION", ip, f"Updated decision status to {status} for application ID: {application_id}")
         return {"message": f"Candidate {status.lower()} successfully."}

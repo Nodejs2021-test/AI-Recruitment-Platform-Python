@@ -43,6 +43,8 @@ def test_validate_docx_requires_word_document_parts():
         (b"%PDF-1.7\nresume", "resume.exe", 400),
         (b"%PDF-1.7\n" + b"x" * (10 * 1024 * 1024), "resume.pdf", 413),
     ],
+    # Explicit ids: by default the 10 MB value itself becomes the test name.
+    ids=["wrong-signature", "wrong-extension", "too-large"],
 )
 def test_reject_invalid_resume_uploads(file_bytes, file_name, status_code):
     with pytest.raises(HTTPException) as error:
@@ -130,6 +132,7 @@ def test_registration_recovers_when_candidate_role_row_is_missing(monkeypatch):
             return FakeQuery(name, self)
 
     monkeypatch.setattr(auth_service, "supabase_admin", FakeSupabase())
+    monkeypatch.setattr(auth_service, "find_user_by_email", lambda *_args: None)
 
     with pytest.raises(HTTPException) as error:
         import asyncio
@@ -145,8 +148,9 @@ def test_registration_recovers_when_candidate_role_row_is_missing(monkeypatch):
             content_type="application/pdf",
         ))
 
-    assert error.value.status_code == 400
-    assert error.value.detail == "Stop after role lookup"
+    # Reaching account creation proves the role lookup recovered; the internal error is not shown to users.
+    assert error.value.status_code == 502
+    assert "Stop after role lookup" not in error.value.detail
 
 
 def test_job_application_is_blocked_when_resume_record_is_missing(monkeypatch):

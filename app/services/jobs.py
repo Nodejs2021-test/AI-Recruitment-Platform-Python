@@ -1,13 +1,14 @@
-import os
+import asyncio
 import json
-import time
 import logging
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
 from fastapi import HTTPException
+from app.core.concurrency import run_query
 from app.core.constants import JobStatus, Roles
 from app.core.supabase import supabase_admin
 from app.services.audit import AuditService
 from app.services.ai import AIService
+from app.services.resume_files import remove_temp_file, validate_resume_upload, write_temp_file
 
 logger = logging.getLogger("jobs_service")
 
@@ -26,22 +27,13 @@ class JobService:
 
     @staticmethod
     async def parse_job_description(file_bytes: bytes, file_name: str) -> dict:
-        temp_path = os.path.join(os.getcwd(), f"{int(time.time() * 1000)}_{file_name}")
-        with open(temp_path, "wb") as f:
-            f.write(file_bytes)
-
+        # Job descriptions accept the same document types and size as resumes.
+        file_name, _ = validate_resume_upload(file_bytes, file_name, label="Job description")
+        temp_path = await asyncio.to_thread(write_temp_file, file_bytes, file_name)
         try:
-            job_details = await AIService.generate_job_from_jd(temp_path)
-            return job_details
-        except Exception as err:
-            logger.error(f"Error parsing JD with AI: {err}")
-            raise HTTPException(status_code=500, detail=f"AI Parsing failed: {err}")
+            return await AIService.generate_job_from_jd(temp_path)
         finally:
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
+            await asyncio.to_thread(remove_temp_file, temp_path)
 
     @staticmethod
     async def create_job(payload: dict, hr_user_id: int, ip: Optional[str] = None) -> dict:
@@ -51,7 +43,7 @@ class JobService:
         else:
             skills_str = json.dumps([s.strip() for s in str(req_skills).split(",") if s.strip()])
 
-        res = supabase_admin.table("jobs").insert({
+        res = await run_query(supabase_admin.table("jobs").insert({
             "title": payload["title"],
             "department": payload["department"],
             "experienceRequired": payload["experienceRequired"],
@@ -60,8 +52,8 @@ class JobService:
             "salaryRange": payload["salaryRange"],
             "description": payload["description"],
             "requiredSkills": skills_str,
-            "status": JobStatus.OPEN
-        }).execute()
+            "status": payload.get("status") or JobStatus.OPEN
+        }))
 
         job = res.data[0] if res.data else None
         if not job:
@@ -72,7 +64,7 @@ class JobService:
 
     @staticmethod
     async def update_job(job_id: int, payload: dict, hr_user_id: int, ip: Optional[str] = None) -> dict:
-        existing_res = supabase_admin.table("jobs").select("*").eq("id", job_id).single().execute()
+        existing_res = await run_query(supabase_admin.table("jobs").select("*").eq("id", job_id).maybe_single())
         existing = existing_res.data
         if not existing:
             raise HTTPException(status_code=404, detail="Job not found")
@@ -99,7 +91,7 @@ class JobService:
             "updatedAt": "now()"
         }
 
-        res = supabase_admin.table("jobs").update(update_data).eq("id", job_id).execute()
+        res = await run_query(supabase_admin.table("jobs").update(update_data).eq("id", job_id))
         updated_job = res.data[0] if res.data else None
         if not updated_job:
             raise HTTPException(status_code=500, detail="Failed to update job")
@@ -109,12 +101,12 @@ class JobService:
 
     @staticmethod
     async def delete_job(job_id: int, hr_user_id: int, ip: Optional[str] = None) -> bool:
-        existing_res = supabase_admin.table("jobs").select("*").eq("id", job_id).single().execute()
+        existing_res = await run_query(supabase_admin.table("jobs").select("*").eq("id", job_id).maybe_single())
         existing = existing_res.data
         if not existing:
             raise HTTPException(status_code=404, detail="Job not found")
 
-        supabase_admin.table("jobs").delete().eq("id", job_id).execute()
+        await run_query(supabase_admin.table("jobs").delete().eq("id", job_id))
         AuditService.log(hr_user_id, "DELETE_JOB", ip, f"Deleted job ID: {job_id}, Title: {existing['title']}")
         return True
 
@@ -130,7 +122,9 @@ class JobService:
         query = supabase_admin.table("jobs").select("*, applications(count)").order("createdAt", desc=True)
 
         if keyword:
-            query = query.or_(f"title.ilike.%{keyword}%,description.ilike.%{keyword}%")
+            # Quoted so that commas, dots and brackets are searched for instead of being read as filter syntax.
+            pattern = keyword.replace("\\", "\\\\").replace('"', '\\"')
+            query = query.or_(f'title.ilike."%{pattern}%",description.ilike."%{pattern}%"')
         if department and department != "all":
             query = query.eq("department", department)
         if location:
@@ -140,7 +134,7 @@ class JobService:
         if status:
             query = query.eq("status", status)
 
-        res = query.execute()
+        res = await run_query(query)
         jobs = res.data or []
 
         jobs_list = []
@@ -162,10 +156,10 @@ class JobService:
 
         # Check candidate Premium membership for personalized skill matching
         if user and user.get("role") == Roles.CANDIDATE:
-            cand_res = supabase_admin.table("candidates").select("*").eq("userId", user["id"]).maybe_single().execute()
+            cand_res = await run_query(supabase_admin.table("candidates").select("*").eq("userId", user["id"]).maybe_single())
             candidate = cand_res.data if cand_res else None
             if candidate and candidate.get("membershipType") == "Premium":
-                resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single().execute()
+                resume_res = await run_query(supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single())
                 resume = resume_res.data if resume_res else None
                 if resume:
                     resume_obj = {}
@@ -189,7 +183,7 @@ class JobService:
 
     @staticmethod
     async def get_job_by_id(job_id: int, user: Optional[dict] = None) -> dict:
-        res = supabase_admin.table("jobs").select("*").eq("id", job_id).single().execute()
+        res = await run_query(supabase_admin.table("jobs").select("*").eq("id", job_id).maybe_single())
         job = res.data
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
@@ -202,10 +196,10 @@ class JobService:
 
         match_percentage = None
         if user and user.get("role") == Roles.CANDIDATE:
-            cand_res = supabase_admin.table("candidates").select("*").eq("userId", user["id"]).maybe_single().execute()
+            cand_res = await run_query(supabase_admin.table("candidates").select("*").eq("userId", user["id"]).maybe_single())
             candidate = cand_res.data if cand_res else None
             if candidate and candidate.get("membershipType") == "Premium":
-                resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single().execute()
+                resume_res = await run_query(supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).limit(1).maybe_single())
                 resume = resume_res.data if resume_res else None
                 if resume:
                     resume_obj = {}

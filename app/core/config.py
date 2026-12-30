@@ -15,7 +15,11 @@ class Settings(BaseSettings):
     SMTP_PASS: str = ""
     SMTP_FROM: str = ""
     ENVIRONMENT: str = "development"
+    APP_NAME: str = "HireDesk"
     ASSESSMENT_DURATION_MINUTES: int = 15
+    ASSESSMENT_TOTAL_QUESTIONS: int = 10
+    # Keep off until payments exist: it lets candidates give themselves Premium for free.
+    PREMIUM_SELF_UPGRADE_ENABLED: bool = False
     HR_EMAIL: str = "hr@recruitment.local"
 
     SUPABASE_URL: str

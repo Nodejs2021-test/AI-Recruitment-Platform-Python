@@ -1,23 +1,48 @@
-from supabase import create_client, Client
-from app.core.config import settings
 import logging
+
+import httpx
+from supabase import create_client, Client, ClientOptions
+
+from app.core.config import settings
 
 logger = logging.getLogger("supabase")
 
 if not settings.SUPABASE_URL or not settings.SUPABASE_SERVICE_ROLE_KEY:
     raise ValueError("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.")
 
+
+def _create_http_client() -> httpx.Client:
+    # Queries run in worker threads. HTTP/1.1 gives each thread its own pooled connection;
+    # a single multiplexed HTTP/2 connection is not reliable when shared between threads.
+    return httpx.Client(
+        http2=False,
+        timeout=httpx.Timeout(20.0, connect=10.0),
+        limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+        follow_redirects=True,
+    )
+
+
 supabase_admin: Client = create_client(
     settings.SUPABASE_URL,
-    settings.SUPABASE_SERVICE_ROLE_KEY
+    settings.SUPABASE_SERVICE_ROLE_KEY,
+    options=ClientOptions(httpx_client=_create_http_client()),
 )
+
+_auth_http_client = _create_http_client()
+
 
 def create_supabase_auth_client() -> Client:
     """Create an isolated client for user sign-in/refresh so supabase_admin keeps service_role headers."""
     return create_client(
         settings.SUPABASE_URL,
-        settings.SUPABASE_SERVICE_ROLE_KEY
+        settings.SUPABASE_SERVICE_ROLE_KEY,
+        options=ClientOptions(
+            httpx_client=_auth_http_client,
+            auto_refresh_token=False,
+            persist_session=False,
+        ),
     )
+
 
 def ensure_resumes_bucket_exists():
     try:

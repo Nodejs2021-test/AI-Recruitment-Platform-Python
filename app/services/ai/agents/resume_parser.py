@@ -1,14 +1,20 @@
 import logging
 from app.services.ai.client import get_ai_client, MODEL_NAME
-from app.services.ai.extractor import extract_text_from_file
+from app.services.ai.extractor import extract_text
 from app.services.ai.parser import clean_and_parse_json
 
 logger = logging.getLogger("agent.resume_parser")
 
+def failed_analysis() -> dict:
+    """Result for a CV that could not be analysed. Unknown values stay empty instead of being invented."""
+    return {"analysisStatus": "FAILED", "experience": None, "roleMatch": None, "confidence": None, "skills": []}
+
 async def parse_resume(file_path: str, file_name: str) -> dict:
-    raw_text = extract_text_from_file(file_path)
-    client = get_ai_client()
-    
+    raw_text = await extract_text(file_path)
+    if not raw_text:
+        logger.warning("[AGENT: ResumeParser] No readable text in the uploaded CV")
+        return failed_analysis()
+
     logger.info(f"[AGENT: ResumeParser] Parsing CV ({file_name}) using {MODEL_NAME}...")
 
     prompt = f"""You are an expert ATS (Applicant Tracking System) parser. Extract information from the CV text.
@@ -25,9 +31,10 @@ Return ONLY a valid JSON object matching the following structure (no markdown bl
 }}
 
 Resume text:
-{raw_text or 'Filename: ' + file_name}"""
+{raw_text}"""
 
     try:
+        client = get_ai_client()
         response = await client.chat.completions.create(
             model=MODEL_NAME,
             temperature=0.1,
@@ -37,16 +44,8 @@ Resume text:
             ]
         )
         content = response.choices[0].message.content or "{}"
-        return clean_and_parse_json(content)
+        parsed = clean_and_parse_json(content)
+        return parsed if isinstance(parsed, dict) else failed_analysis()
     except Exception as err:
         logger.error(f"[AGENT: ResumeParser] CV parsing failed: {err}")
-        return {
-            "name": "Candidate",
-            "experience": 3,
-            "roleMatch": "Software Engineer",
-            "confidence": 50,
-            "skills": [{"name": "Problem Solving", "rating": 5}],
-            "education": "University Degree",
-            "certifications": [],
-            "projects": []
-        }
+        return failed_analysis()

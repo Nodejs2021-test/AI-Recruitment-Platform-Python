@@ -2,9 +2,27 @@ import logging
 import json
 from typing import List, Dict, Any, Optional
 from app.services.ai.client import get_ai_client, MODEL_NAME
+from app.services.ai.agents.assessment_evaluator import normalize_answer_string
 from app.services.ai.parser import clean_and_parse_json
 
 logger = logging.getLogger("agent.assessment_generator")
+
+def validate_question(question: Any, skill: str, difficulty: str) -> Optional[dict]:
+    """Return a usable question, or None if a candidate could never answer it correctly."""
+    if not isinstance(question, dict) or not question.get("questionText") or not isinstance(question.get("options"), list):
+        return None
+    options = list(dict.fromkeys(str(option).strip() for option in question["options"] if str(option).strip()))
+    answer = normalize_answer_string(str(question.get("correctAnswer") or ""))
+    matching = [option for option in options if normalize_answer_string(option) == answer]
+    if len(options) < 2 or len(matching) != 1:
+        return None
+    return {
+        **question,
+        "options": options,
+        "correctAnswer": matching[0],
+        "skill": str(question.get("skill") or skill)[:100],
+        "difficulty": str(question.get("difficulty") or difficulty)[:50],
+    }
 
 async def generate_single_question(
     skills_with_ratings: List[Dict[str, Any]],
@@ -14,9 +32,8 @@ async def generate_single_question(
     experience_years: Optional[int] = None,
     job: Optional[Dict[str, Any]] = None
 ) -> dict:
-    client = get_ai_client()
     previous_questions = previous_questions or []
-    
+
     skill_info = next((s for s in skills_with_ratings if s.get("skill", "").lower() == target_skill.lower()), {"skill": target_skill, "rating": 4})
     rating = skill_info.get("rating", 6)
     difficulty = "Easy" if rating <= 4 else ("Medium" if rating <= 8 else "Hard")
@@ -50,6 +67,7 @@ Return ONLY a valid single JSON object matching this schema (no markdown, no arr
 }}"""
 
     try:
+        client = get_ai_client()
         response = await client.chat.completions.create(
             model=MODEL_NAME,
             temperature=0.3,
@@ -59,9 +77,10 @@ Return ONLY a valid single JSON object matching this schema (no markdown, no arr
             ]
         )
         content = response.choices[0].message.content or "{}"
-        parsed = clean_and_parse_json(content)
-        if isinstance(parsed, dict) and parsed.get("questionText") and isinstance(parsed.get("options"), list):
-            return parsed
+        question = validate_question(clean_and_parse_json(content), target_skill, difficulty)
+        if question:
+            return question
+        logger.warning(f"[AGENT: AssessmentGenerator] Discarded an unusable question for {target_skill} (index {question_index})")
     except Exception as err:
         logger.error(f"[AGENT: AssessmentGenerator] Single question gen failed for {target_skill} (index {question_index}): {err}")
 
@@ -82,55 +101,3 @@ Return ONLY a valid single JSON object matching this schema (no markdown, no arr
         "timeLimitSeconds": 120 if is_logical else 0,
         "requiresWhiteboard": is_logical
     }
-
-async def generate_questions(
-    skills_with_ratings: List[Dict[str, Any]],
-    previous_questions: List[str] = None,
-    experience_years: Optional[int] = None,
-    job: Optional[Dict[str, Any]] = None
-) -> List[dict]:
-    client = get_ai_client()
-    previous_questions = previous_questions or []
-    skills_context = ", ".join([f"{s.get('skill')} (rating: {s.get('rating')}/5 stars)" for s in skills_with_ratings])
-    
-    prompt = f"""You are an expert technical recruitment assessment generator. Generate exactly 10 UNIQUE multiple-choice questions distributed across: {skills_context}.
-{"Previous questions to avoid: " + json.dumps(previous_questions) if previous_questions else ""}
-
-Return ONLY a valid JSON array of 10 objects:
-[
-  {{
-    "questionText": "Question text?",
-    "options": ["A", "B", "C", "D"],
-    "correctAnswer": "A",
-    "explanation": "Why A is correct",
-    "skill": "skill_name",
-    "difficulty": "Medium",
-    "isLogical": false,
-    "timeLimitSeconds": 0,
-    "requiresWhiteboard": false
-  }}
-]"""
-
-    try:
-        response = await client.chat.completions.create(
-            model=MODEL_NAME,
-            temperature=0.3,
-            messages=[
-                {"role": "system", "content": "You generate assessment questions in pure JSON array format."},
-                {"role": "user", "content": prompt}
-            ]
-        )
-        content = response.choices[0].message.content or "[]"
-        questions = clean_and_parse_json(content)
-        if isinstance(questions, list) and len(questions) > 0:
-            return questions[:10]
-    except Exception as err:
-        logger.error(f"[AGENT: AssessmentGenerator] 10 questions gen failed: {err}")
-
-    # Fallback to generating 10 questions individually
-    result = []
-    for i in range(1, 11):
-        skill = skills_with_ratings[(i - 1) % len(skills_with_ratings)].get("skill", "General") if skills_with_ratings else "General"
-        q = await generate_single_question(skills_with_ratings, skill, i, previous_questions, experience_years, job)
-        result.append(q)
-    return result

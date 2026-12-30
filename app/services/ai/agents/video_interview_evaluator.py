@@ -1,5 +1,5 @@
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict
 from app.services.ai.client import get_ai_client, MODEL_NAME
 from app.services.ai.parser import clean_and_parse_json
 

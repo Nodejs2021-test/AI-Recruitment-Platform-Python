@@ -1,12 +1,20 @@
 from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, HTTPException, status
+from pydantic import ValidationError
 from typing import Optional
-from app.models.auth import LoginInput, RefreshTokenInput, ForgotPasswordInput, ChangePasswordInput
+from app.models.auth import RegisterInput, LoginInput, RefreshTokenInput, ForgotPasswordInput, ChangePasswordInput
 from app.services.auth import AuthService
 from app.services.resume_files import MAX_RESUME_SIZE_BYTES, validate_resume_upload
-from app.services.audit import AuditService
-from app.core.security import get_current_user, get_client_ip
+from app.core.security import get_bearer_token, get_current_user, get_client_ip
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+REGISTRATION_FIELD_ERRORS = {
+    "fullName": "Enter your full name.",
+    "email": "Enter a valid email address.",
+    "phoneNumber": "Phone number must be exactly 10 digits.",
+    "password": "Password must be at least 8 characters.",
+    "membershipType": "Choose a valid membership plan.",
+}
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 async def register(
@@ -18,15 +26,27 @@ async def register(
     membershipType: str = Form("Non-Premium"),
     resume: UploadFile = File(...)
 ):
+    try:
+        form = RegisterInput(
+            fullName=fullName, email=email, phoneNumber=phoneNumber,
+            password=password, membershipType=membershipType,
+        )
+    except ValidationError as err:
+        field = str(err.errors()[0]["loc"][0])
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": REGISTRATION_FIELD_ERRORS[field], "field": field},
+        ) from err
+
     file_bytes = await resume.read(MAX_RESUME_SIZE_BYTES + 1)
     validate_resume_upload(file_bytes, resume.filename)
     ip = get_client_ip(request)
     return await AuthService.register_user(
-        full_name=fullName,
-        email=email,
-        phone_number=phoneNumber,
-        password=password,
-        membership_type=membershipType,
+        full_name=form.fullName,
+        email=form.email,
+        phone_number=form.phoneNumber,
+        password=form.password,
+        membership_type=form.membershipType,
         file_bytes=file_bytes,
         file_name=resume.filename or "resume.pdf",
         content_type=resume.content_type or "application/pdf",
@@ -47,9 +67,10 @@ async def refresh_token(payload: RefreshTokenInput):
     return await AuthService.refresh_user_session(payload.refreshToken)
 
 @router.post("/logout", status_code=status.HTTP_200_OK)
-async def logout(request: Request, current_user: dict = Depends(get_current_user)):
-    ip = get_client_ip(request)
-    AuditService.log(current_user["id"], "LOGOUT", ip, "User logged out")
+async def logout(request: Request, token: Optional[str] = Depends(get_bearer_token)):
+    # Signing out must succeed even when the access token has already expired.
+    if token:
+        await AuthService.logout_user(token, get_client_ip(request))
     return {"message": "Logged out successfully"}
 
 @router.post("/forgot-password", status_code=status.HTTP_200_OK)

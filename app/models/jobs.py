@@ -10,6 +10,7 @@ class CreateJobInput(BaseModel):
     salaryRange: str = Field(..., min_length=2)
     description: str = Field(..., min_length=20)
     requiredSkills: Union[List[str], str]
+    status: Literal['OPEN', 'CLOSED'] = 'OPEN'
 
 class UpdateJobInput(BaseModel):
     title: Optional[str] = Field(None, min_length=5, max_length=100)

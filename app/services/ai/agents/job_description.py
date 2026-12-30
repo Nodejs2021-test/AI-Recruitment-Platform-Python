@@ -1,14 +1,17 @@
 import logging
+from fastapi import HTTPException
 from app.services.ai.client import get_ai_client, MODEL_NAME
-from app.services.ai.extractor import extract_text_from_file
+from app.services.ai.extractor import extract_text
 from app.services.ai.parser import clean_and_parse_json
 
 logger = logging.getLogger("agent.job_description")
 
 async def parse_job_description(file_path: str) -> dict:
-    raw_text = extract_text_from_file(file_path)
+    raw_text = await extract_text(file_path)
+    if not raw_text:
+        raise HTTPException(status_code=422, detail="No text could be read from this document. Try a text-based PDF or DOCX file.")
     client = get_ai_client()
-    
+
     logger.info(f"[AGENT: JobDescription] Extracting JD details using {MODEL_NAME}...")
 
     prompt = f"""You are an expert HR Recruitment Assistant. Parse the following job description and extract the details into a structured JSON format matching exactly the schema below.
@@ -42,13 +45,4 @@ Job Description:
         return clean_and_parse_json(content)
     except Exception as err:
         logger.error(f"[AGENT: JobDescription] JD parsing failed: {err}")
-        return {
-            "title": "Software Engineer",
-            "department": "Engineering",
-            "experienceRequired": "3+ years",
-            "employmentType": "Full-time",
-            "location": "Remote",
-            "salaryRange": "Negotiable",
-            "description": raw_text[:500] if raw_text else "Job description extracted.",
-            "requiredSkills": "React, Python, SQL"
-        }
+        raise HTTPException(status_code=503, detail="The job description could not be analysed. Please try again or fill in the form manually.") from err

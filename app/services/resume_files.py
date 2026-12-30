@@ -2,6 +2,7 @@ import io
 import logging
 import os
 import re
+import tempfile
 import uuid
 import zipfile
 from typing import Optional
@@ -25,32 +26,63 @@ _RESUME_TYPES = {
 }
 
 
-def validate_resume_upload(file_bytes: bytes, file_name: Optional[str]) -> tuple[str, str]:
+def validate_resume_upload(file_bytes: bytes, file_name: Optional[str], label: str = "Resume") -> tuple[str, str]:
     if not file_bytes:
-        raise HTTPException(status_code=400, detail="Choose a non-empty PDF, DOC, or DOCX resume.")
+        raise HTTPException(status_code=400, detail=f"{label} must be a non-empty PDF, DOC, or DOCX file.")
     if len(file_bytes) > MAX_RESUME_SIZE_BYTES:
-        raise HTTPException(status_code=413, detail="Resume exceeds the 10 MB upload limit.")
+        raise HTTPException(status_code=413, detail=f"{label} exceeds the 10 MB upload limit.")
 
     safe_name = re.split(r"[\\/]", file_name or "")[-1].strip()
     safe_name = re.sub(r"[\x00-\x1f\x7f]", "", safe_name)
     extension = os.path.splitext(safe_name)[1].lower()
     if not safe_name or len(safe_name) > 255 or extension not in _RESUME_TYPES:
-        raise HTTPException(status_code=400, detail="Resume must be a PDF, DOC, or DOCX file.")
+        raise HTTPException(status_code=400, detail=f"{label} must be a PDF, DOC, or DOCX file.")
 
     content_type, signature = _RESUME_TYPES[extension]
     if not file_bytes.startswith(signature):
-        raise HTTPException(status_code=400, detail="The resume file does not match its file type.")
+        raise HTTPException(status_code=400, detail=f"{label} content does not match its file type.")
 
     if extension == ".docx":
         try:
             with zipfile.ZipFile(io.BytesIO(file_bytes)) as document:
                 required_parts = {"[Content_Types].xml", "word/document.xml"}
                 if not required_parts.issubset(document.namelist()):
-                    raise HTTPException(status_code=400, detail="The DOCX resume is invalid.")
+                    raise HTTPException(status_code=400, detail=f"{label} is not a valid DOCX file.")
         except zipfile.BadZipFile as err:
-            raise HTTPException(status_code=400, detail="The DOCX resume is invalid.") from err
+            raise HTTPException(status_code=400, detail=f"{label} is not a valid DOCX file.") from err
 
     return safe_name, content_type
+
+
+def write_temp_file(file_bytes: bytes, file_name: str) -> str:
+    """Save bytes for text extraction under a generated name; only the extension comes from the user."""
+    extension = os.path.splitext(file_name)[1].lower()
+    suffix = extension if extension in _RESUME_TYPES else ""
+    with tempfile.NamedTemporaryFile(prefix="recruitment_", suffix=suffix, delete=False) as temp_file:
+        temp_file.write(file_bytes)
+        return temp_file.name
+
+
+def remove_temp_file(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.exception("Could not remove temporary file")
+
+
+def candidate_metrics(ai_result: dict) -> dict:
+    """Candidate columns from an AI result, leaving out anything the AI could not determine."""
+    metrics = {}
+    for column, key in (("experienceYears", "experience"), ("confidence", "confidence")):
+        try:
+            metrics[column] = round(float(ai_result.get(key)))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    if ai_result.get("roleMatch"):
+        metrics["roleMatch"] = str(ai_result["roleMatch"])[:255]
+    return metrics
 
 
 def resume_storage_key(file_path: str) -> Optional[str]:

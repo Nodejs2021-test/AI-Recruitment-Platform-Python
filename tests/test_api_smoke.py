@@ -12,12 +12,9 @@ def test_health_endpoint():
     assert response.json()["status"] == "ok"
 
 
-def test_openapi_documents_agent_api():
-    response = client.get("/openapi.json")
-    assert response.status_code == 200
-    paths = response.json()["paths"]
-    assert "/api/agents/workflow" in paths
-    assert "/api/agents/approval" in paths
+def test_unused_agent_api_is_removed():
+    paths = client.get("/openapi.json").json()["paths"]
+    assert not [path for path in paths if path.startswith("/api/agents")]
 
 
 def test_openapi_documents_interviewer_approval_workflow():

@@ -1,26 +1,42 @@
-import os
-import json
-import time
 import asyncio
+import json
 import logging
+import os
 from typing import Optional, List, Any
 from fastapi import HTTPException
+from app.core.concurrency import fetch_all, run_in_background, run_query, spawn
 from app.core.config import settings
-from app.core.constants import ApplicationStatus
+from app.core.constants import ApplicationStatus, InterviewStatus, JobStatus, Roles
+from app.core.security import forget_user
 from app.core.supabase import supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
 from app.services.ai import AIService
 from app.services.resume_files import (
+    candidate_metrics,
     read_stored_resume,
     remove_stored_resume,
+    remove_temp_file,
     resume_access,
     resume_storage_key,
     store_resume,
     validate_resume_upload,
+    write_temp_file,
 )
+from app.services.skills import save_candidate_skills
 
 logger = logging.getLogger("candidate_service")
+
+NOTE_PREFIX = "Note added: "
+
+CLOSED_INTERVIEW_STATUSES = (
+    InterviewStatus.CANCELLED, InterviewStatus.NOT_ATTENDED, InterviewStatus.REJECTED, InterviewStatus.UNAVAILABLE,
+)
+
+# Skills can only be rated before the assessment is generated from them.
+RATEABLE_STATUSES = (
+    ApplicationStatus.APPLIED, ApplicationStatus.CV_ANALYZED, ApplicationStatus.SKILL_RATED,
+)
 
 
 class CandidateService:
@@ -38,40 +54,33 @@ class CandidateService:
 
     @staticmethod
     async def apply_for_job(job_id: int, user_id: int, ip: Optional[str] = None) -> dict:
-        cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
+        cand_res = await run_query(supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single())
         candidate = cand_res.data if cand_res else None
         if not candidate:
-            c_ins = supabase_admin.table("candidates").insert({"userId": user_id}).execute()
+            c_ins = await run_query(supabase_admin.table("candidates").insert({"userId": user_id}))
             candidate = c_ins.data[0] if c_ins.data else None
 
         if not candidate:
             raise HTTPException(status_code=500, detail="Candidate profile error")
 
-        existing_app_res = supabase_admin.table("applications").select("id").eq("candidateId", candidate["id"]).eq("jobId", job_id).maybe_single().execute()
+        existing_app_res = await run_query(supabase_admin.table("applications").select("id").eq("candidateId", candidate["id"]).eq("jobId", job_id).maybe_single())
         if existing_app_res and existing_app_res.data:
             raise HTTPException(status_code=400, detail="You have already applied for this job")
 
-        job_res = supabase_admin.table("jobs").select("*").eq("id", job_id).maybe_single().execute()
+        job_res = await run_query(supabase_admin.table("jobs").select("*").eq("id", job_id).maybe_single())
         job = job_res.data if job_res else None
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
+        if (job.get("status") or JobStatus.OPEN) != JobStatus.OPEN:
+            raise HTTPException(status_code=409, detail="This position is no longer accepting applications")
 
-        resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).execute()
+        resume_res = await run_query(supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True))
         resumes = resume_res.data or []
         resume = None
-        temp_path = ""
-        uploads_dir = os.path.join(os.getcwd(), "uploads")
-        os.makedirs(uploads_dir, exist_ok=True)
+        file_bytes = b""
         for stored_resume in resumes:
             try:
-                file_bytes = read_stored_resume(stored_resume)
-                extension = os.path.splitext(stored_resume.get("fileName") or "")[1].lower()
-                temp_path = os.path.join(
-                    uploads_dir,
-                    f"{candidate['id']}_{time.time_ns()}_apply{extension}",
-                )
-                with open(temp_path, "wb") as resume_file:
-                    resume_file.write(file_bytes)
+                file_bytes = await asyncio.to_thread(read_stored_resume, stored_resume)
                 resume = stored_resume
                 break
             except HTTPException as err:
@@ -90,46 +99,38 @@ class CandidateService:
             )
 
         try:
-            app_res = supabase_admin.table("applications").insert({
+            app_res = await run_query(supabase_admin.table("applications").insert({
                 "candidateId": candidate["id"],
                 "jobId": job_id,
                 "status": ApplicationStatus.APPLIED
-            }).execute()
-        except Exception:
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    logger.exception("Could not remove temporary resume after failed application insert")
+            }))
+        except Exception as err:
+            if "duplicate key" in str(err).lower():
+                raise HTTPException(status_code=400, detail="You have already applied for this job") from err
             raise
         application = app_res.data[0] if app_res.data else None
         if not application:
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    logger.exception("Could not remove temporary resume after empty application insert")
             raise HTTPException(status_code=500, detail="Failed to create application")
 
-        supabase_admin.table("candidate_status_logs").insert({
+        await run_query(supabase_admin.table("candidate_status_logs").insert({
             "applicationId": application["id"],
             "previousStatus": ApplicationStatus.APPLIED,
             "newStatus": ApplicationStatus.APPLIED,
             "changedById": user_id,
             "notes": "Initial job application submitted."
-        }).execute()
+        }))
 
         # Fetch candidate user details for test invitation email
-        user_res = supabase_admin.table("users").select("*").eq("id", user_id).single().execute()
+        user_res = await run_query(supabase_admin.table("users").select("fullName, email").eq("id", user_id).maybe_single())
         cand_user = user_res.data
 
         # Background analysis
-        asyncio.create_task(CandidateService._process_resume_analysis_async(
+        spawn(CandidateService._process_resume_analysis_async(
             application_id=application["id"],
-            candidate=candidate,
+            candidate_id=candidate["id"],
             job=job,
-            job_id=job_id,
-            temp_path=temp_path,
+            file_bytes=file_bytes,
+            file_name=resume.get("fileName") or "",
             user_id=user_id,
             ip=ip,
             cand_user=cand_user
@@ -144,200 +145,110 @@ class CandidateService:
     @staticmethod
     async def _process_resume_analysis_async(
         application_id: int,
-        candidate: dict,
+        candidate_id: int,
         job: dict,
-        job_id: int,
-        temp_path: str,
+        file_bytes: bytes,
+        file_name: str,
         user_id: int,
         ip: Optional[str],
         cand_user: Optional[dict]
     ):
         logger.info(f"[BACKGROUND] Starting resume analysis for Application {application_id}...")
+        temp_path = await asyncio.to_thread(write_temp_file, file_bytes, file_name)
         try:
-            if temp_path and os.path.exists(temp_path):
-                ai_result = await AIService.analyze_resume(temp_path, job)
-            else:
-                ai_result = {
-                    "experience": candidate.get("experienceYears", 3),
-                    "roleMatch": candidate.get("roleMatch", 60),
-                    "confidence": candidate.get("confidence", 50),
-                    "skills": [{"name": "Problem Solving", "rating": 6}]
-                }
-        except Exception as e:
-            logger.error(f"[BACKGROUND] AI matching error: {e}")
-            ai_result = {
-                "experience": candidate.get("experienceYears", 3),
-                "roleMatch": candidate.get("roleMatch", 60),
-                "confidence": candidate.get("confidence", 50),
-                "skills": [{"name": "Problem Solving", "rating": 6}]
-            }
+            ai_result = await AIService.analyze_resume(temp_path, job)
         finally:
-            if temp_path and os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
+            await asyncio.to_thread(remove_temp_file, temp_path)
 
-        extracted_skills = ai_result.get("skills", [])
-        skill_names = []
-        for s in extracted_skills:
-            name = s.get("name", "") if isinstance(s, dict) else str(s)
-            rating = s.get("rating", 5) if isinstance(s, dict) else 5
-            if not name:
-                continue
-            skill_names.append(name)
+        try:
+            skill_names = await save_candidate_skills(candidate_id, ai_result.get("skills"), application_id)
+        except Exception:
+            # The candidate can still add skills by hand, so the application must keep moving.
+            logger.exception("Could not save extracted skills for application %s", application_id)
+            skill_names = []
 
-            sk_res = supabase_admin.table("skills").select("*").eq("name", name).maybe_single().execute()
-            sk = sk_res.data if sk_res else None
-            if not sk:
-                ins = supabase_admin.table("skills").insert({"name": name}).execute()
-                sk = ins.data[0] if ins.data else None
-
-            if sk:
-                try:
-                    supabase_admin.table("candidate_skills").upsert({
-                        "candidateId": candidate["id"],
-                        "applicationId": application_id,
-                        "skillId": sk["id"]
-                    }, on_conflict="applicationId,skillId").execute()
-                    supabase_admin.table("skill_ratings").upsert({
-                        "candidateId": candidate["id"],
-                        "applicationId": application_id,
-                        "skillId": sk["id"],
-                        "rating": rating
-                    }, on_conflict="applicationId,skillId").execute()
-                except Exception:
-                    pass
-
-        supabase_admin.table("applications").update({
+        # HR may already have moved the application on while the CV was being analysed.
+        advanced = await run_query(supabase_admin.table("applications").update({
             "status": ApplicationStatus.CV_ANALYZED
-        }).eq("id", application_id).execute()
+        }).eq("id", application_id).eq("status", ApplicationStatus.APPLIED))
+        if not advanced.data:
+            logger.info(f"[BACKGROUND] Application {application_id} moved on before analysis finished.")
+            return
 
-        supabase_admin.table("candidate_status_logs").insert({
+        await run_query(supabase_admin.table("candidate_status_logs").insert({
             "applicationId": application_id,
             "previousStatus": ApplicationStatus.APPLIED,
             "newStatus": ApplicationStatus.CV_ANALYZED,
             "changedById": user_id,
-            "notes": f"Resume parsed against job requirements. Extracted: {', '.join(skill_names)}"
-        }).execute()
+            "notes": (
+                f"Resume parsed against job requirements. Extracted: {', '.join(skill_names)}" if skill_names
+                else "No skills could be extracted from the CV. The candidate can add them manually."
+            )
+        }))
 
-        AuditService.log(user_id, "APPLY_JOB", ip, f"Applied to job {job.get('title')} (ID: {job_id}). CV Analyzed.")
+        AuditService.log(user_id, "APPLY_JOB", ip, f"Applied to job {job.get('title')} (ID: {job.get('id')}). CV Analyzed.")
 
         if cand_user and cand_user.get("email"):
             test_link = f"{settings.FRONTEND_URL}/assessment/{application_id}"
-            try:
-                EmailService.send_test_invitation_email(
-                    cand_user.get("fullName", "Candidate"),
-                    cand_user["email"],
-                    job.get("title", "Position"),
-                    test_link
-                )
-            except Exception as email_err:
-                logger.error(f"Failed to send test invitation email: {email_err}")
+            run_in_background(EmailService.send_test_invitation_email, cand_user.get("fullName", "Candidate"),
+                cand_user["email"],
+                job.get("title", "Position"),
+                test_link
+            )
 
         logger.info(f"[BACKGROUND] Application {application_id} analysis complete.")
 
     @staticmethod
     async def update_candidate_cv(file_bytes: bytes, file_name: str, content_type: str, user_id: int, ip: Optional[str] = None) -> dict:
         file_name, content_type = validate_resume_upload(file_bytes, file_name)
-        cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
+        cand_res = await run_query(supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single())
         candidate = cand_res.data if cand_res else None
         if not candidate:
             raise HTTPException(status_code=404, detail="Candidate profile not found")
 
-        file_path, file_name, content_type = store_resume(file_bytes, file_name, candidate["id"])
-        uploads_dir = os.path.join(os.getcwd(), "uploads")
-        os.makedirs(uploads_dir, exist_ok=True)
-        local_file_path = os.path.join(
-            uploads_dir,
-            f"{candidate['id']}_{time.time_ns()}_resume{os.path.splitext(file_name)[1].lower()}",
+        file_path, file_name, content_type = await asyncio.to_thread(
+            store_resume, file_bytes, file_name, candidate["id"]
         )
+        temp_path = await asyncio.to_thread(write_temp_file, file_bytes, file_name)
         try:
-            with open(local_file_path, "wb") as resume_file:
-                resume_file.write(file_bytes)
-        except OSError as err:
-            remove_stored_resume(file_path)
-            logger.exception("Could not create temporary resume for parsing")
-            raise HTTPException(status_code=500, detail="Could not process the uploaded CV.") from err
-
-        try:
-            ai_result = await AIService.parse_resume(local_file_path, file_name)
-        except Exception as err:
-            logger.error(f"AI parsing error: {err}")
-            ai_result = {
-                "experience": 3,
-                "roleMatch": 50,
-                "confidence": 50,
-                "skills": [{"name": "Problem Solving", "rating": 5}]
-            }
+            ai_result = await AIService.parse_resume(temp_path, file_name)
         finally:
-            if file_path.startswith("http") and os.path.exists(local_file_path):
-                try:
-                    os.remove(local_file_path)
-                except Exception:
-                    pass
+            await asyncio.to_thread(remove_temp_file, temp_path)
 
         try:
-            resume_res = supabase_admin.table("resumes").insert({
+            resume_res = await run_query(supabase_admin.table("resumes").insert({
                 "candidateId": candidate["id"],
                 "filePath": file_path,
                 "fileName": file_name,
                 "fileType": content_type,
                 "parsedData": json.dumps(ai_result)
-            }).execute()
+            }))
             if not resume_res.data:
                 raise HTTPException(status_code=500, detail="Could not save resume details.")
         except Exception:
-            remove_stored_resume(file_path)
-            if os.path.exists(local_file_path):
-                try:
-                    os.remove(local_file_path)
-                except OSError:
-                    logger.exception("Could not remove temporary resume after database insert failure")
+            await asyncio.to_thread(remove_stored_resume, file_path)
             raise
 
-        supabase_admin.table("candidates").update({
-            "experienceYears": ai_result.get("experience", 3),
-            "roleMatch": ai_result.get("roleMatch", 50),
-            "confidence": ai_result.get("confidence", 50)
-        }).eq("id", candidate["id"]).execute()
-
-        extracted_skills = ai_result.get("skills", [])
-        for skill_obj in extracted_skills:
-            skill_name = skill_obj.get("name") if isinstance(skill_obj, dict) else str(skill_obj)
-            rating_val = skill_obj.get("rating", 5) if isinstance(skill_obj, dict) else 5
-            if not skill_name:
-                continue
-
-            sk_res = supabase_admin.table("skills").select("*").eq("name", skill_name).maybe_single().execute()
-            sk = sk_res.data if sk_res else None
-            if not sk:
-                ins = supabase_admin.table("skills").insert({"name": skill_name}).execute()
-                sk = ins.data[0] if ins.data else None
-
-            if sk:
-                try:
-                    supabase_admin.table("candidate_skills").insert({
-                        "candidateId": candidate["id"],
-                        "skillId": sk["id"]
-                    }).execute()
-                    supabase_admin.table("skill_ratings").insert({
-                        "candidateId": candidate["id"],
-                        "skillId": sk["id"],
-                        "rating": rating_val
-                    }).execute()
-                except Exception:
-                    pass
+        metrics = candidate_metrics(ai_result)
+        if metrics:
+            await run_query(supabase_admin.table("candidates").update(metrics).eq("id", candidate["id"]))
+        try:
+            await save_candidate_skills(candidate["id"], ai_result.get("skills"))
+        except Exception:
+            logger.exception("CV was saved, but its skills could not be stored")
 
         AuditService.log(user_id, "UPDATE_CV", ip, f"Updated candidate resume: {file_name}")
         return {
-            "message": "CV updated and parsed successfully",
+            "message": (
+                "CV updated and parsed successfully" if ai_result.get("analysisStatus") != "FAILED"
+                else "CV updated. Automatic analysis is currently unavailable."
+            ),
             "parsedData": ai_result
         }
 
     @staticmethod
     async def rate_candidate_skills(application_id: int, ratings: List[Any], user_id: int, ip: Optional[str] = None) -> dict:
-        app_res = supabase_admin.table("applications").select("*, candidate:candidates(userId)").eq("id", application_id).single().execute()
+        app_res = await run_query(supabase_admin.table("applications").select("*, candidate:candidates(userId)").eq("id", application_id).maybe_single())
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Application not found")
@@ -347,54 +258,26 @@ class CandidateService:
         if cand_user_id != user_id:
             raise HTTPException(status_code=403, detail="Access denied: Not your application")
 
-        supabase_admin.table("skill_ratings").delete().eq("applicationId", application_id).execute()
-        supabase_admin.table("candidate_skills").delete().eq("applicationId", application_id).execute()
+        if application.get("status") not in RATEABLE_STATUSES:
+            raise HTTPException(status_code=409, detail="Skills can no longer be changed for this application")
 
-        for item in ratings:
-            skill_name = getattr(item, "skillName", None) or (item.get("skillName") if isinstance(item, dict) else "")
-            rating_raw = getattr(item, "rating", None) or (item.get("rating") if isinstance(item, dict) else 5)
-            try:
-                score_val = int(rating_raw)
-            except Exception:
-                continue
-
-            if score_val <= 5:
-                score_val = score_val * 2
-
-            sk_res = supabase_admin.table("skills").select("*").eq("name", skill_name).maybe_single().execute()
-            sk = sk_res.data if sk_res else None
-            if not sk:
-                ins = supabase_admin.table("skills").insert({"name": skill_name}).execute()
-                sk = ins.data[0] if ins.data else None
-
-            if sk:
-                try:
-                    supabase_admin.table("candidate_skills").upsert({
-                        "candidateId": application["candidateId"],
-                        "applicationId": application_id,
-                        "skillId": sk["id"]
-                    }, on_conflict="applicationId,skillId").execute()
-                    supabase_admin.table("skill_ratings").upsert({
-                        "candidateId": application["candidateId"],
-                        "applicationId": application_id,
-                        "skillId": sk["id"],
-                        "rating": score_val
-                    }, on_conflict="applicationId,skillId").execute()
-                except Exception:
-                    pass
+        rated_skills = [{"name": item.skillName, "rating": item.rating} for item in ratings]
+        await run_query(supabase_admin.table("skill_ratings").delete().eq("applicationId", application_id))
+        await run_query(supabase_admin.table("candidate_skills").delete().eq("applicationId", application_id))
+        await save_candidate_skills(application["candidateId"], rated_skills, application_id)
 
         previous_status = application.get("status", ApplicationStatus.APPLIED)
-        supabase_admin.table("applications").update({
+        await run_query(supabase_admin.table("applications").update({
             "status": ApplicationStatus.SKILL_RATED
-        }).eq("id", application_id).execute()
+        }).eq("id", application_id))
 
-        supabase_admin.table("candidate_status_logs").insert({
+        await run_query(supabase_admin.table("candidate_status_logs").insert({
             "applicationId": application_id,
             "previousStatus": previous_status,
             "newStatus": ApplicationStatus.SKILL_RATED,
             "changedById": user_id,
             "notes": "Candidate completed skill self-ratings."
-        }).execute()
+        }))
 
         AuditService.log(user_id, "RATE_SKILLS", ip, f"Rated skills for application ID: {application_id}")
         return {
@@ -406,42 +289,44 @@ class CandidateService:
     async def get_candidate_profile(user_id: int) -> dict:
         profile_query = """
             *,
-            user:users(*),
+            user:users(id, email, fullName, phoneNumber),
             resumes:resumes(*),
             skillRatings:skill_ratings(*, skill:skills(*)),
             interviewSlots:interview_slots(*)
         """
-        cand_res = supabase_admin.table("candidates").select(profile_query).eq("userId", user_id).maybe_single().execute()
+        cand_res = await run_query(supabase_admin.table("candidates").select(profile_query).eq("userId", user_id).maybe_single())
         profile = cand_res.data if cand_res else None
         if not profile:
             try:
-                supabase_admin.table("candidates").insert({"userId": user_id}).execute()
+                await run_query(supabase_admin.table("candidates").insert({"userId": user_id}))
             except Exception:
                 logger.exception("Could not create missing candidate profile for user %s", user_id)
-            cand_res = supabase_admin.table("candidates").select(profile_query).eq("userId", user_id).maybe_single().execute()
+            cand_res = await run_query(supabase_admin.table("candidates").select(profile_query).eq("userId", user_id).maybe_single())
             profile = cand_res.data if cand_res else None
         if not profile:
             raise HTTPException(status_code=404, detail="Candidate profile is not available. Please contact support.")
         resumes = profile.get("resumes") or []
         resumes.sort(key=lambda resume: resume.get("id", 0), reverse=True)
         profile["resumes"] = resumes
-        profile["resumeAvailable"] = CandidateService._annotate_resume_availability(resumes)
+        profile["resumeAvailable"] = await asyncio.to_thread(CandidateService._annotate_resume_availability, resumes)
         return profile
 
     @staticmethod
     async def update_candidate_profile(user_id: int, supabase_uid: str, full_name: str, phone_number: str, ip: Optional[str] = None) -> dict:
         name_clean = full_name.strip()
-        phone_check = supabase_admin.table("users").select("id").eq("phoneNumber", phone_number).neq("id", user_id).maybe_single().execute()
-        if phone_check and phone_check.data:
+        if not name_clean:
+            raise HTTPException(status_code=400, detail="Enter your full name")
+        phone_check = await run_query(supabase_admin.table("users").select("id").eq("phoneNumber", phone_number).neq("id", user_id).limit(1))
+        if phone_check.data:
             raise HTTPException(status_code=400, detail="Phone number is already in use by another account")
 
-        user_update = supabase_admin.table("users").update({
+        user_update = await run_query(supabase_admin.table("users").update({
             "fullName": name_clean,
             "phoneNumber": phone_number
-        }).eq("id", user_id).execute()
+        }).eq("id", user_id))
 
         try:
-            supabase_admin.auth.admin.update_user_by_id(supabase_uid, {
+            await asyncio.to_thread(supabase_admin.auth.admin.update_user_by_id, supabase_uid, {
                 "user_metadata": {
                     "fullName": name_clean,
                     "phoneNumber": phone_number
@@ -450,26 +335,30 @@ class CandidateService:
         except Exception as e:
             logger.warning(f"Could not update Auth user metadata: {e}")
 
+        forget_user(user_id)
         AuditService.log(user_id, "UPDATE_PROFILE", ip, "Candidate updated profile")
-        return user_update.data[0] if user_update.data else {}
+        updated = user_update.data[0] if user_update.data else {}
+        return {key: updated.get(key) for key in ("id", "email", "fullName", "phoneNumber")}
 
     @staticmethod
     async def upgrade_candidate(user_id: int, ip: Optional[str] = None) -> dict:
-        cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
+        if not settings.PREMIUM_SELF_UPGRADE_ENABLED:
+            raise HTTPException(status_code=403, detail="Premium membership is not available yet")
+        cand_res = await run_query(supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single())
         candidate = cand_res.data if cand_res else None
         if not candidate:
             raise HTTPException(status_code=404, detail="Candidate profile not found")
 
-        res = supabase_admin.table("candidates").update({
+        res = await run_query(supabase_admin.table("candidates").update({
             "membershipType": "Premium"
-        }).eq("id", candidate["id"]).execute()
+        }).eq("id", candidate["id"]))
 
         AuditService.log(user_id, "UPGRADE_PREMIUM", ip, "Upgraded candidate membership to Premium")
         return res.data[0] if res.data else {}
 
     @staticmethod
     async def delete_candidate_account(user_id: int, supabase_uid: str, ip: Optional[str] = None) -> dict:
-        cand_res = supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single().execute()
+        cand_res = await run_query(supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single())
         candidate = cand_res.data if cand_res else None
         if not candidate:
             raise HTTPException(status_code=404, detail="Candidate profile not found")
@@ -477,12 +366,12 @@ class CandidateService:
         candidate_id = candidate["id"]
 
         # 1. Clean up storage files
-        resumes_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate_id).execute()
+        resumes_res = await run_query(supabase_admin.table("resumes").select("*").eq("candidateId", candidate_id))
         resumes = resumes_res.data or []
         for r in resumes:
             fp = r.get("filePath", "")
             if resume_storage_key(fp):
-                remove_stored_resume(fp)
+                await asyncio.to_thread(remove_stored_resume, fp)
             else:
                 lp = os.path.join(os.getcwd(), "uploads", os.path.basename(fp))
                 if os.path.exists(lp):
@@ -492,60 +381,65 @@ class CandidateService:
                         logger.exception("Could not remove local resume file %s", lp)
 
         # 2. Cascade delete database records
-        apps_res = supabase_admin.table("applications").select("id").eq("candidateId", candidate_id).execute()
+        apps_res = await run_query(supabase_admin.table("applications").select("id").eq("candidateId", candidate_id))
         app_ids = [a["id"] for a in (apps_res.data or [])]
 
         if app_ids:
-            assessments_res = supabase_admin.table("assessments").select("id").in_("applicationId", app_ids).execute()
+            assessments_res = await run_query(supabase_admin.table("assessments").select("id").in_("applicationId", app_ids))
             ass_ids = [ass["id"] for ass in (assessments_res.data or [])]
             if ass_ids:
-                supabase_admin.table("answers").delete().in_("assessmentId", ass_ids).execute()
-                supabase_admin.table("questions").delete().in_("assessmentId", ass_ids).execute()
-                supabase_admin.table("assessments").delete().in_("id", ass_ids).execute()
+                await run_query(supabase_admin.table("answers").delete().in_("assessmentId", ass_ids))
+                await run_query(supabase_admin.table("questions").delete().in_("assessmentId", ass_ids))
+                await run_query(supabase_admin.table("assessments").delete().in_("id", ass_ids))
 
-            supabase_admin.table("results").delete().in_("applicationId", app_ids).execute()
-            supabase_admin.table("candidate_status_logs").delete().in_("applicationId", app_ids).execute()
+            await run_query(supabase_admin.table("results").delete().in_("applicationId", app_ids))
+            await run_query(supabase_admin.table("candidate_status_logs").delete().in_("applicationId", app_ids))
 
-            interviews_res = supabase_admin.table("interviews").select("id").in_("applicationId", app_ids).execute()
+            interviews_res = await run_query(supabase_admin.table("interviews").select("id").in_("applicationId", app_ids))
             interview_ids = [i["id"] for i in (interviews_res.data or [])]
             if interview_ids:
-                supabase_admin.table("reminder_logs").delete().in_("interviewId", interview_ids).execute()
-                supabase_admin.table("interviews").delete().in_("id", interview_ids).execute()
+                await run_query(supabase_admin.table("reminder_logs").delete().in_("interviewId", interview_ids))
+                await run_query(supabase_admin.table("interviews").delete().in_("id", interview_ids))
 
-            supabase_admin.table("applications").delete().in_("id", app_ids).execute()
+            await run_query(supabase_admin.table("applications").delete().in_("id", app_ids))
 
-        supabase_admin.table("interview_slots").delete().eq("candidateId", candidate_id).execute()
-        supabase_admin.table("skill_ratings").delete().eq("candidateId", candidate_id).execute()
-        supabase_admin.table("candidate_skills").delete().eq("candidateId", candidate_id).execute()
-        supabase_admin.table("resumes").delete().eq("candidateId", candidate_id).execute()
-        supabase_admin.table("candidates").delete().eq("id", candidate_id).execute()
-        supabase_admin.table("audit_logs").update({"userId": None}).eq("userId", user_id).execute()
-        supabase_admin.table("users").delete().eq("id", user_id).execute()
+        await run_query(supabase_admin.table("interview_slots").delete().eq("candidateId", candidate_id))
+        await run_query(supabase_admin.table("skill_ratings").delete().eq("candidateId", candidate_id))
+        await run_query(supabase_admin.table("candidate_skills").delete().eq("candidateId", candidate_id))
+        await run_query(supabase_admin.table("resumes").delete().eq("candidateId", candidate_id))
+        await run_query(supabase_admin.table("candidates").delete().eq("id", candidate_id))
+        await run_query(supabase_admin.table("audit_logs").update({"userId": None}).eq("userId", user_id))
+        await run_query(supabase_admin.table("users").delete().eq("id", user_id))
 
         # 3. Delete from Supabase Auth
         try:
-            supabase_admin.auth.admin.delete_user(supabase_uid)
+            await asyncio.to_thread(supabase_admin.auth.admin.delete_user, supabase_uid)
         except Exception as err:
             logger.warning(f"Could not delete auth user: {err}")
 
+        forget_user(user_id)
         AuditService.log(None, "DELETE_ACCOUNT", ip, f"Candidate userId: {user_id} deleted account permanently")
         return {"message": "Account permanently deleted successfully"}
 
     @staticmethod
     async def get_candidate_applications(user_id: int) -> List[dict]:
-        cand_res = supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single().execute()
+        cand_res = await run_query(supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single())
         candidate = cand_res.data if cand_res else None
         if not candidate:
             return []
 
-        apps_res = supabase_admin.table("applications").select("""
-            *,
+        # Never include questions (they carry the correct answers) or interview evaluations here.
+        apps_res = await run_query(supabase_admin.table("applications").select("""
+            id, candidateId, jobId, status, score, recommendation, rejectedFeedback, createdAt, updatedAt,
             job:jobs(*),
-            skill_ratings:skill_ratings(*, skill:skills(*)),
-            assessments:assessments(*, questions:questions(*), answers:answers(*)),
-            results:results(*),
-            interviews:interviews(*)
-        """).eq("candidateId", candidate["id"]).order("createdAt", desc=True).execute()
+            skill_ratings:skill_ratings(id, rating, skill:skills(id, name)),
+            assessments:assessments(id, status, score, startTime, endTime, totalQuestions),
+            results:results(id, finalScore, recommendation, createdAt),
+            interviews:interviews(
+              id, status, date, timeSlot, timeZone, startAt, endAt, interviewerName,
+              meetingLink, interviewRound, interviewMode
+            )
+        """).eq("candidateId", candidate["id"]).order("createdAt", desc=True))
 
         apps = apps_res.data or []
         for app in apps:
@@ -555,18 +449,24 @@ class CandidateService:
                     job["requiredSkills"] = json.loads(job["requiredSkills"])
                 except Exception:
                     job["requiredSkills"] = []
+            # Newest first, with live interviews ahead of cancelled or missed ones.
+            interviews = app.get("interviews") or []
+            interviews.sort(
+                key=lambda item: (item.get("status") not in CLOSED_INTERVIEW_STATUSES, item["id"]), reverse=True
+            )
+            app["interviews"] = interviews
         return apps
 
     @staticmethod
     async def generate_rejection_feedback(application_id: int, user_id: int) -> str:
-        app_res = supabase_admin.table("applications").select("""
+        app_res = await run_query(supabase_admin.table("applications").select("""
             *,
             job:jobs(*),
             candidate:candidates(*),
             skillRatings:skill_ratings(*, skill:skills(*)),
             results:results(*),
             assessments:assessments(*, questions:questions(*), answers:answers(*))
-        """).eq("id", application_id).single().execute()
+        """).eq("id", application_id).maybe_single())
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Application not found")
@@ -605,62 +505,43 @@ class CandidateService:
             assessment_context=assessment_context
         )
 
-        supabase_admin.table("applications").update({
+        await run_query(supabase_admin.table("applications").update({
             "rejectedFeedback": feedback
-        }).eq("id", application_id).execute()
+        }).eq("id", application_id))
 
         return feedback
 
     @staticmethod
     async def match_resume(file_bytes: Optional[bytes], file_name: Optional[str], job_description: str, user_id: int) -> dict:
-        uploads_dir = os.path.join(os.getcwd(), "uploads")
-        os.makedirs(uploads_dir, exist_ok=True)
-        local_file_path = ""
-        should_cleanup = False
-
         if file_bytes and file_name:
             file_name, _ = validate_resume_upload(file_bytes, file_name)
-            extension = os.path.splitext(file_name)[1].lower()
-            local_file_path = os.path.join(uploads_dir, f"{user_id}_{time.time_ns()}_match{extension}")
-            with open(local_file_path, "wb") as f:
-                f.write(file_bytes)
-            should_cleanup = True
         else:
-            cand_res = supabase_admin.table("candidates").select("id").eq("userId", user_id).single().execute()
+            cand_res = await run_query(supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single())
             candidate = cand_res.data
             if not candidate:
                 raise HTTPException(status_code=404, detail="Candidate profile not found")
 
-            resume_res = supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True).execute()
-            resumes = resume_res.data or []
-            resume = next(
-                (item for item in resumes if resume_access(item)[0]),
-                None,
-            )
-            if not resume:
+            resume_res = await run_query(supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True))
+            file_bytes = None
+            for resume in resume_res.data or []:
+                try:
+                    file_bytes = await asyncio.to_thread(read_stored_resume, resume)
+                    file_name = resume.get("fileName") or ""
+                    break
+                except HTTPException as err:
+                    if err.status_code != 409:
+                        raise
+            if not file_bytes:
                 raise HTTPException(
                     status_code=409,
                     detail="No available CV was found. Upload a new CV before analyzing.",
                 )
 
-            data_bytes = read_stored_resume(resume)
-            extension = os.path.splitext(resume.get("fileName") or "")[1].lower()
-            local_file_path = os.path.join(
-                uploads_dir,
-                f"{user_id}_{time.time_ns()}_temp_match{extension}",
-            )
-            with open(local_file_path, "wb") as resume_file:
-                resume_file.write(data_bytes)
-            should_cleanup = True
-
+        temp_path = await asyncio.to_thread(write_temp_file, file_bytes, file_name)
         try:
-            return await AIService.analyze_and_match_resume(local_file_path, job_description)
+            return await AIService.analyze_and_match_resume(temp_path, job_description)
         finally:
-            if should_cleanup and local_file_path and os.path.exists(local_file_path):
-                try:
-                    os.remove(local_file_path)
-                except Exception:
-                    pass
+            await asyncio.to_thread(remove_temp_file, temp_path)
 
     @staticmethod
     async def optimize_resume(job_description: str, original_resume_text: str) -> dict:
@@ -668,14 +549,12 @@ class CandidateService:
 
     @staticmethod
     async def get_applicants_list() -> List[dict]:
-        res = supabase_admin.table("applications").select("""
-            *,
-            candidate:candidates(user:users(*)),
-            job:jobs(*),
-            results:results(*)
-        """).order("createdAt", desc=True).execute()
+        apps = await fetch_all(lambda: supabase_admin.table("applications").select("""
+            id, candidateId, jobId, status, score, recommendation, createdAt,
+            candidate:candidates(user:users(fullName, email, phoneNumber)),
+            job:jobs(title)
+        """).order("createdAt", desc=True).order("id", desc=True))
 
-        apps = res.data or []
         output = []
         for app in apps:
             cand_user = app.get("candidate", {}).get("user", {}) if isinstance(app.get("candidate"), dict) else {}
@@ -697,13 +576,13 @@ class CandidateService:
 
     @staticmethod
     async def get_applicant_details(application_id: int) -> dict:
-        res = supabase_admin.table("applications").select("""
+        res = await run_query(supabase_admin.table("applications").select("""
             *,
             job:jobs(*),
             skillRatings:skill_ratings(*, skill:skills(*)),
             candidate:candidates(
               *,
-              user:users(*),
+              user:users(id, email, fullName, phoneNumber),
               resumes:resumes(*),
               interviewSlots:interview_slots(*)
             ),
@@ -711,34 +590,70 @@ class CandidateService:
             results:results(*),
             statusLogs:candidate_status_logs(*),
             interviews:interviews(*)
-        """).eq("id", application_id).single().execute()
+        """).eq("id", application_id).maybe_single())
         if not res.data:
             raise HTTPException(status_code=404, detail="Application not found")
-        candidate = res.data.get("candidate")
+        application = res.data
+        candidate = application.get("candidate")
         if isinstance(candidate, dict):
             resumes = candidate.get("resumes") or []
             resumes.sort(key=lambda resume: resume.get("id", 0), reverse=True)
-        CandidateService._annotate_resume_availability(resumes)
-        return res.data
+            await asyncio.to_thread(CandidateService._annotate_resume_availability, resumes)
+        application["notes"] = await CandidateService._extract_notes(application.get("statusLogs") or [])
+        return application
+
+    @staticmethod
+    async def _extract_notes(status_logs: List[dict]) -> List[dict]:
+        """HR notes are stored as status log entries; return them in the shape the profile page shows."""
+        entries = [log for log in status_logs if (log.get("notes") or "").startswith(NOTE_PREFIX)]
+        if not entries:
+            return []
+        author_ids = list({log["changedById"] for log in entries})
+        authors = (await run_query(
+            supabase_admin.table("users").select("id, fullName").in_("id", author_ids)
+        )).data or []
+        names = {author["id"]: author["fullName"] for author in authors}
+        entries.sort(key=lambda log: log["id"], reverse=True)
+        return [
+            {
+                "id": log["id"],
+                "note": log["notes"][len(NOTE_PREFIX):],
+                "createdAt": log.get("timestamp"),
+                "author": {"fullName": names.get(log["changedById"], "HR Member")},
+            }
+            for log in entries
+        ]
+
+    @staticmethod
+    async def get_local_resume(resume_id: int, user: dict) -> tuple[bytes, dict]:
+        """Read a resume kept on the server's disk (older uploads) for its owner or for HR."""
+        res = await run_query(
+            supabase_admin.table("resumes").select("*, candidate:candidates(userId)").eq("id", resume_id).maybe_single()
+        )
+        resume = res.data
+        is_staff = user["role"] in (Roles.HR, Roles.ADMIN)
+        if not resume or not (is_staff or (resume.get("candidate") or {}).get("userId") == user["id"]):
+            raise HTTPException(status_code=404, detail="Resume not found")
+        return await asyncio.to_thread(read_stored_resume, resume), resume
 
     @staticmethod
     async def update_application_status(application_id: int, status: str, notes: Optional[str], hr_user_id: int, ip: Optional[str] = None) -> dict:
-        app_res = supabase_admin.table("applications").select("*, candidate:candidates(user:users(*)), job:jobs(*)").eq("id", application_id).single().execute()
+        app_res = await run_query(supabase_admin.table("applications").select("*, candidate:candidates(user:users(id, email, fullName, phoneNumber)), job:jobs(*)").eq("id", application_id).maybe_single())
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Application not found")
 
         prev_status = application.get("status", ApplicationStatus.APPLIED)
-        up_res = supabase_admin.table("applications").update({"status": status}).eq("id", application_id).execute()
+        up_res = await run_query(supabase_admin.table("applications").update({"status": status}).eq("id", application_id))
         updated_app = up_res.data[0] if up_res.data else application
 
-        supabase_admin.table("candidate_status_logs").insert({
+        await run_query(supabase_admin.table("candidate_status_logs").insert({
             "applicationId": application_id,
             "previousStatus": prev_status,
             "newStatus": status,
             "changedById": hr_user_id,
             "notes": notes or "Status updated by HR."
-        }).execute()
+        }))
 
         AuditService.log(hr_user_id, "UPDATE_STATUS", ip, f"Updated application {application_id} status from {prev_status} to {status}")
 
@@ -749,36 +664,27 @@ class CandidateService:
 
         if status == ApplicationStatus.SHORTLISTED and cand_email:
             availability_link = f"{settings.FRONTEND_URL}/candidate-dashboard?tab=availability&applicationId={application_id}"
-            try:
-                EmailService.send_shortlist_email(cand_name, cand_email, availability_link)
-            except Exception as e:
-                logger.error(f"Failed to send shortlist email: {e}")
+            run_in_background(EmailService.send_shortlist_email, cand_name, cand_email, availability_link)
         elif status == ApplicationStatus.REJECTED and cand_email:
-            try:
-                EmailService.send_rejection_email(cand_name, cand_email, job_title)
-            except Exception as e:
-                logger.error(f"Failed to send rejection email: {e}")
+            run_in_background(EmailService.send_rejection_email, cand_name, cand_email, job_title)
         elif status == ApplicationStatus.SELECTED and cand_email:
-            try:
-                EmailService.send_selection_email(cand_name, cand_email, job_title)
-            except Exception as e:
-                logger.error(f"Failed to send selection email: {e}")
+            run_in_background(EmailService.send_selection_email, cand_name, cand_email, job_title)
 
         return updated_app
 
     @staticmethod
     async def add_application_note(application_id: int, note: str, hr_user_id: int) -> bool:
-        app_res = supabase_admin.table("applications").select("status").eq("id", application_id).single().execute()
+        app_res = await run_query(supabase_admin.table("applications").select("status").eq("id", application_id).maybe_single())
         application = app_res.data
         if not application:
             raise HTTPException(status_code=404, detail="Application not found")
 
         curr_status = application.get("status", ApplicationStatus.APPLIED)
-        supabase_admin.table("candidate_status_logs").insert({
+        await run_query(supabase_admin.table("candidate_status_logs").insert({
             "applicationId": application_id,
             "previousStatus": curr_status,
             "newStatus": curr_status,
             "changedById": hr_user_id,
-            "notes": f"Note added: {note}"
-        }).execute()
+            "notes": f"{NOTE_PREFIX}{note}"
+        }))
         return True
