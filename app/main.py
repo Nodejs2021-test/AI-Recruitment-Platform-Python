@@ -41,6 +41,7 @@ app = FastAPI(
 
 # 1. Request protection middleware (registered before CORS so that CORS wraps every response)
 IDEMPOTENT_PATHS = (
+    "/api/auth/login",
     "/api/auth/refresh",
     "/api/auth/logout",
     "/api/assessments/start",

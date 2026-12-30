@@ -154,7 +154,7 @@ def tested(client, db):
 
 
 def test_hr_list_shows_everything_for_all_filters(tested):
-    rows = tested(testStatus="ALL", passFail="ALL")
+    rows = tested(testStatus="ALL", passFail="ALL", jobTitle="ALL", candidateName="", minScore="")
     assert sorted((r["candidateName"], r["passFail"]) for r in rows) == [("Ann", "QUALIFIED"), ("Bob", "REVIEW"), ("Cy", "FAILED")]
     assert rows[0]["timeTaken"] == "5m 30s"
     assert all(r["testStatus"] and r["applicationId"] for r in rows)

@@ -16,14 +16,14 @@ def cors(response):
 
 def test_duplicate_response_has_cors_headers(client):
     body = {"email": "bad", "password": ""}
-    client.post("/api/auth/login", json=body, headers={"Origin": ORIGIN})
-    repeated = client.post("/api/auth/login", json=body, headers={"Origin": ORIGIN})
+    client.post("/api/auth/register", json=body, headers={"Origin": ORIGIN})
+    repeated = client.post("/api/auth/register", json=body, headers={"Origin": ORIGIN})
     assert (repeated.status_code, cors(repeated)) == (409, ORIGIN)
 
 
 def test_different_content_or_user_is_not_a_duplicate(client):
-    first = client.post("/api/auth/login", json={"email": "a", "password": ""})
-    second = client.post("/api/auth/login", json={"email": "b", "password": ""})
+    first = client.post("/api/auth/register", json={"email": "a", "password": ""})
+    second = client.post("/api/auth/register", json={"email": "b", "password": ""})
     assert (first.status_code, second.status_code) == (400, 400)
     path = "/api/candidates/upgrade"
     assert client.post(path, headers=as_user("cand")).status_code == 403
@@ -89,3 +89,11 @@ def test_user_cache_expires(client, db, monkeypatch):
     monkeypatch.setattr(security.time, "monotonic", lambda: now + security.USER_CACHE_SECONDS + 1)
     db.users_by_token.clear()
     assert client.get("/api/candidates/applications", headers=as_user("cand")).status_code == 401
+
+
+def test_signing_in_again_at_once_is_not_a_duplicate(client, monkeypatch):
+    def offline():
+        raise ConnectionError("offline")
+    monkeypatch.setattr("app.services.auth.create_supabase_auth_client", offline)
+    bodies = [client.post("/api/auth/login", json={"email": "a@example.com", "password": "same"}) for _ in range(2)]
+    assert [response.status_code for response in bodies] == [503, 503]

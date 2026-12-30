@@ -757,7 +757,7 @@ class AssessmentService:
             return None if value in ("", "ALL") else value
 
         candidate_filter = (filters.get("candidateName") or "").strip().lower()
-        job_filter = (filters.get("jobTitle") or "").strip().lower()
+        job_filter = (choice("jobTitle") or "").lower()
         status_filter = choice("testStatus")
         # PASS and FAIL are the names used by earlier clients.
         outcome_filter = {"PASS": "QUALIFIED", "FAIL": "FAILED"}.get(choice("passFail"), choice("passFail"))
