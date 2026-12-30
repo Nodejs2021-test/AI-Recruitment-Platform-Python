@@ -15,14 +15,25 @@ def application(client, db):
     return db.tables["applications"][0]
 
 
-def test_candidate_list_never_asks_for_answers_or_evaluations(client, db, application, monkeypatch):
+def test_candidate_list_never_asks_for_questions_or_answers(client, db, application, monkeypatch):
     selected = []
     query_class = type(db.table("x"))
     monkeypatch.setattr(query_class, "select", lambda self, *c, **_k: selected.extend(c) or self)
     assert client.get("/api/candidates/applications", headers=as_user("cand")).status_code == 200
     columns = " ".join(selected)
-    for private in ("questions", "correctAnswer", "answers", "additionalInstructions", "venue", "interviews(*)"):
+    for private in ("questions", "correctAnswer", "answers"):
         assert private not in columns
+
+
+def test_candidate_list_hides_evaluations_and_works_without_scheduling_columns(client, application):
+    application["interviews"] = [{
+        "id": 1, "status": "COMPLETED", "date": "2026-12-01", "timeSlot": "10:00 - 11:00",
+        "venue": "secret answers", "additionalInstructions": "secret evaluation",
+    }]
+    response = client.get("/api/candidates/applications", headers=as_user("cand"))
+    assert response.status_code == 200 and "secret" not in response.text
+    interview = response.json()[0]["interviews"][0]
+    assert (interview["date"], interview["timeZone"], interview["startAt"]) == ("2026-12-01", None, None)
 
 
 def test_live_interview_is_listed_before_newer_cancelled_one(client, application):

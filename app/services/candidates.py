@@ -29,6 +29,10 @@ logger = logging.getLogger("candidate_service")
 
 NOTE_PREFIX = "Note added: "
 
+CANDIDATE_INTERVIEW_FIELDS = (
+    "id", "status", "date", "timeSlot", "timeZone", "startAt", "endAt", "interviewerName",
+    "meetingLink", "interviewRound", "interviewMode",
+)
 CLOSED_INTERVIEW_STATUSES = (
     InterviewStatus.CANCELLED, InterviewStatus.NOT_ATTENDED, InterviewStatus.REJECTED, InterviewStatus.UNAVAILABLE,
 )
@@ -428,17 +432,15 @@ class CandidateService:
         if not candidate:
             return []
 
-        # Never include questions (they carry the correct answers) or interview evaluations here.
+        # Never return questions (they carry the correct answers) or interview evaluations here.
+        # Interview fields are picked below, so a database without the scheduling columns still works.
         apps_res = await run_query(supabase_admin.table("applications").select("""
             id, candidateId, jobId, status, score, recommendation, rejectedFeedback, createdAt, updatedAt,
             job:jobs(*),
             skill_ratings:skill_ratings(id, rating, skill:skills(id, name)),
             assessments:assessments(id, status, score, startTime, endTime, totalQuestions),
             results:results(id, finalScore, recommendation, createdAt),
-            interviews:interviews(
-              id, status, date, timeSlot, timeZone, startAt, endAt, interviewerName,
-              meetingLink, interviewRound, interviewMode
-            )
+            interviews:interviews(*)
         """).eq("candidateId", candidate["id"]).order("createdAt", desc=True))
 
         apps = apps_res.data or []
@@ -454,7 +456,9 @@ class CandidateService:
             interviews.sort(
                 key=lambda item: (item.get("status") not in CLOSED_INTERVIEW_STATUSES, item["id"]), reverse=True
             )
-            app["interviews"] = interviews
+            app["interviews"] = [
+                {field: item.get(field) for field in CANDIDATE_INTERVIEW_FIELDS} for item in interviews
+            ]
         return apps
 
     @staticmethod
