@@ -56,5 +56,20 @@ def stored_analysis(resume: Optional[dict]) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def analysis_summary(resume: Optional[dict]) -> Optional[dict]:
+    """What the candidate needs to know about the analysis of their CV, or None without a CV."""
+    if not resume:
+        return None
+    analysis = stored_analysis(resume)
+    if is_current(analysis):
+        skills = [{"name": s["name"], "rating": s["rating"]} for s in analysis.get("skills") or []]
+        return {"status": "COMPLETED", "message": None, "skills": skills}
+    return {
+        "status": "FAILED",
+        "message": analysis.get("errorMessage") or "This CV has to be analysed again to find your skills.",
+        "skills": [],
+    }
+
+
 def is_current(analysis: dict) -> bool:
     return analysis.get("analysisStatus") == "COMPLETED" and analysis.get("analysisVersion") == ANALYSIS_VERSION

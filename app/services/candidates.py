@@ -12,7 +12,7 @@ from app.core.supabase import supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
 from app.services.ai import AIService
-from app.services.cv_analysis import analyse_cv, is_current, stored_analysis, try_analyse_cv
+from app.services.cv_analysis import analysis_summary, analyse_cv, is_current, stored_analysis, try_analyse_cv
 from app.services.resume_files import (
     candidate_metrics,
     read_stored_resume,
@@ -371,6 +371,7 @@ class CandidateService:
         resumes = profile.get("resumes") or []
         resumes.sort(key=lambda resume: resume.get("id", 0), reverse=True)
         profile["resumes"] = resumes
+        profile["cvAnalysis"] = analysis_summary(resumes[0] if resumes else None)
         # Ratings that belong to one application are shown with that application, not on the profile.
         ratings = profile.get("skillRatings") or []
         profile["skillRatings"] = unique_skill_ratings([r for r in ratings if r.get("applicationId") is None] or ratings)

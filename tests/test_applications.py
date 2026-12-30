@@ -170,6 +170,17 @@ def test_profile_shows_each_skill_once(client, db, application):
     assert [(r["id"], r["skill"]["name"]) for r in ratings] == [(2, "ReactJS")]
 
 
+@pytest.mark.parametrize(("parsed", "status", "skills"), [
+    (cv_with(("React", 8)), "COMPLETED", [{"name": "React", "rating": 8}]),
+    ('{"analysisStatus": "COMPLETED", "skills": [{"name": "Problem Solving"}]}', "FAILED", []),  # an older version's analysis
+    ('{"analysisStatus": "FAILED", "errorMessage": "Try later"}', "FAILED", []),
+])
+def test_profile_states_the_result_of_the_cv_analysis(client, db, application, parsed, status, skills):
+    db.tables["candidates"][0]["resumes"] = [{"id": 1, "candidateId": 7, "filePath": "cv.pdf", "parsedData": parsed}]
+    analysis = client.get("/api/candidates/profile", headers=as_user("cand")).json()["cvAnalysis"]
+    assert (analysis["status"], analysis["skills"]) == (status, skills)
+
+
 def test_generic_rejection_feedback_is_neither_shown_nor_saved(client, db, application, monkeypatch):
     application.update(status="REJECTED", rejectedFeedback=candidates.PLACEHOLDER_FEEDBACK_START + " end-to-end projects.")
     path = "/api/candidates/applications/50/rejection-feedback"
