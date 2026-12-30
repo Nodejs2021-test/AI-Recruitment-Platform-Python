@@ -1,6 +1,5 @@
 import asyncio
 import json
-import logging
 from typing import Optional, List
 from fastapi import HTTPException
 from app.core.concurrency import run_query
@@ -10,7 +9,6 @@ from app.services.audit import AuditService
 from app.services.ai import AIService
 from app.services.resume_files import remove_temp_file, validate_resume_upload, write_temp_file
 
-logger = logging.getLogger("jobs_service")
 
 class JobService:
     @staticmethod

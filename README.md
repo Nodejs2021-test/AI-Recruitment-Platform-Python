@@ -5,12 +5,10 @@ High-performance asynchronous Python backend built with **FastAPI**, **Pydantic 
 
 ## Key Features
 - **47+ REST Endpoints** across 5 modules: Auth, Jobs, Candidates, Assessments, Interviews.
-- **10 Gemini AI Agents** (`gemini-2.5-flash-lite`):
+- **8 Gemini AI Agents** (`gemini-2.5-flash-lite`):
   - Resume Parser Agent
   - Job Description Agent
-  - Talent Match Agent
-  - Assessment Question Generator Agent
-  - Assessment Evaluator Agent
+  - Assessment Question Writer and Reviewer (10 new questions per test, never repeated between candidates)
   - Comprehensive Test Report Agent
   - Rejection Coaching Feedback Agent
   - Resume Optimizer & ATS Matcher Agent
@@ -29,10 +27,10 @@ python -m pip install -r requirements.txt
 ```
 
 ### 2. Environment Variables
-The `.env` file is already configured with your project's Supabase, Gemini, and SMTP credentials.
+The `.env` file is already configured with your project's Supabase, Gemini, and SMTP credentials. If Gemini rejects `GEMINI_API_KEY`, the server log shows `AI_KEY_INVALID`: create a new key in Google AI Studio, replace the value and restart the server. The rest of the platform keeps working meanwhile.
 
 ### 3. Supabase Schema
-For a new database, apply the root `supabase_schema.sql` before starting the API. For an existing database, apply `migrations/phase1_schema_sync.sql` from the repository root in the Supabase SQL Editor before deploying the interview approval workflow. This migration adds timezone-aware interview fields and the database uniqueness indexes used to prevent double bookings.
+For a new database, apply the root `supabase_schema.sql` before starting the API. For an existing database, apply `migrations/phase1_schema_sync.sql` from the repository root in the Supabase SQL Editor before deploying the interview approval workflow. This migration adds timezone-aware interview fields and the database uniqueness indexes used to prevent double bookings. Then apply `migrations/phase2_lookup_indexes.sql` (faster lookups) and `migrations/phase3_question_history.sql` (keeps assessment questions unique across candidates).
 
 ### 4. Start the Server
 ```bash

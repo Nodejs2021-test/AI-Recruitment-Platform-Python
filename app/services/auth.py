@@ -11,9 +11,9 @@ from app.core.security import find_user_by_email, forget_token, get_cached_user
 from app.core.supabase import create_supabase_auth_client, supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
-from app.services.ai import AIService
+from app.services.cv_analysis import try_analyse_cv
 from app.services.resume_files import (
-    candidate_metrics, remove_stored_resume, remove_temp_file, store_resume, validate_resume_upload, write_temp_file
+    candidate_metrics, remove_stored_resume, store_resume, validate_resume_upload
 )
 from app.services.skills import save_candidate_skills
 
@@ -197,11 +197,7 @@ class AuthService:
     @staticmethod
     async def _process_register_resume_parsing_async(candidate_id: int, resume_id: int, file_bytes: bytes, file_name: str):
         logger.info(f"[BACKGROUND] Starting resume parsing for new candidate ID {candidate_id}...")
-        temp_path = await asyncio.to_thread(write_temp_file, file_bytes, file_name)
-        try:
-            ai_result = await AIService.parse_resume(temp_path, file_name)
-        finally:
-            await asyncio.to_thread(remove_temp_file, temp_path)
+        ai_result = await try_analyse_cv(file_bytes, file_name)
 
         await run_query(supabase_admin.table("resumes").update({
             "parsedData": json.dumps(ai_result)

@@ -74,6 +74,13 @@ async def get_test_report(
         requesting_user_role=current_user.get("role")
     )
 
+@router.post("/report/{applicationId}/analysis", status_code=status.HTTP_200_OK)
+async def retry_report_analysis(
+    applicationId: int,
+    current_user: dict = Depends(require_role([Roles.HR, Roles.ADMIN]))
+):
+    return await AssessmentService.retry_ai_report(application_id=applicationId)
+
 @router.get("/admin/tests", status_code=status.HTTP_200_OK)
 async def get_admin_tests(
     candidateName: Optional[str] = Query(None),

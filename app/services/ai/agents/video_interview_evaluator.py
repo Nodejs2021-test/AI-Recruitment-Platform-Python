@@ -1,9 +1,15 @@
-import logging
 from typing import List, Dict
-from app.services.ai.client import get_ai_client, MODEL_NAME
-from app.services.ai.parser import clean_and_parse_json
+from app.services.ai.client import generate_json
 
-logger = logging.getLogger("agent.video_interview_evaluator")
+_REQUIRED_FIELDS = (
+    "technicalKnowledge", "communicationSkills", "confidenceLevel", "problemSolvingAbility",
+    "overallPerformance", "recommendation",
+)
+
+
+def _validate(report):
+    return report if isinstance(report, dict) and all(report.get(field) for field in _REQUIRED_FIELDS) else None
+
 
 class VideoInterviewEvaluatorAgent:
     @staticmethod
@@ -45,33 +51,7 @@ Return ONLY a valid JSON object with the exact structure:
   "recommendation": "Recommended" or "Not Recommended" (Must choose one of these exact strings)
 }}"""
 
-        try:
-            client = get_ai_client()
-            logger.info(f"[AGENT: VideoInterviewEvaluator] Evaluating interview with {MODEL_NAME}...")
-
-            response = await client.chat.completions.create(
-                model=MODEL_NAME,
-                temperature=0.3,
-                messages=[
-                    {"role": "system", "content": "You evaluate video interview responses and return structured JSON reports."},
-                    {"role": "user", "content": prompt}
-                ]
-            )
-            content = response.choices[0].message.content or "{}"
-            parsed = clean_and_parse_json(content)
-            if isinstance(parsed, dict) and "technicalKnowledge" in parsed:
-                return parsed
-        except Exception as err:
-            logger.error(f"[AGENT: VideoInterviewEvaluator] Evaluation failed: {err}")
-
-        return {
-            "evaluationStatus": "PENDING_RETRY",
-            "technicalKnowledge": "Pending manual review — automated AI evaluation was unavailable.",
-            "communicationSkills": "Pending manual review — automated AI evaluation was unavailable.",
-            "confidenceLevel": "Pending manual review — automated AI evaluation was unavailable.",
-            "problemSolvingAbility": "Pending manual review — automated AI evaluation was unavailable.",
-            "overallPerformance": "Automated AI evaluation failed to complete. Please review the candidate's transcript manually or retry evaluation.",
-            "strengths": [],
-            "areasForImprovement": [],
-            "recommendation": "Needs Manual Review"
-        }
+        return await generate_json(
+            "interview_evaluation", "You evaluate video interview responses and return structured JSON reports.",
+            prompt, _validate, temperature=0.3,
+        )

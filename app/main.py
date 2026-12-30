@@ -13,6 +13,7 @@ from app.core.concurrency import shutdown_background_workers
 from app.core.security import (
     build_request_key, check_and_set_duplicate, check_rate_limit, get_client_ip, release_request_key
 )
+from app.services.ai.errors import AIServiceError
 from app.api.auth import router as auth_router
 from app.api.jobs import router as jobs_router
 from app.api.candidates import router as candidates_router
@@ -145,6 +146,11 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     # Services may raise {"error": ..., "field": ...} so the form can show the message next to the field.
     content = exc.detail if isinstance(exc.detail, dict) else {"error": exc.detail}
     return JSONResponse(status_code=exc.status_code, content=content)
+
+@app.exception_handler(AIServiceError)
+async def ai_error_handler(request: Request, exc: AIServiceError):
+    role = getattr(request.state, "user_role", None)
+    return JSONResponse(status_code=exc.http_status, content={"error": exc.message_for(role), "code": exc.code})
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):

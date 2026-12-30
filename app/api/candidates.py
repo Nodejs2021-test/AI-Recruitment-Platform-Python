@@ -3,7 +3,7 @@ from typing import Optional
 from urllib.parse import quote
 from app.models.candidates import (
     ApplyJobInput, RateSkillsInput, UpdateProfileInput,
-    UpdateStatusInput, AddNoteInput, OptimizeResumeInput
+    UpdateStatusInput, AddNoteInput, OptimizeResumeInput, AnalyzeCvInput
 )
 from app.services.candidates import CandidateService
 from app.services.resume_files import MAX_RESUME_SIZE_BYTES
@@ -41,6 +41,16 @@ async def update_cv(
         content_type=resume.content_type or "application/pdf",
         user_id=current_user["id"],
         ip=ip
+    )
+
+@router.post("/analyze-cv", status_code=status.HTTP_200_OK)
+async def analyze_cv(
+    request: Request,
+    payload: AnalyzeCvInput,
+    current_user: dict = Depends(require_role([Roles.CANDIDATE]))
+):
+    return await CandidateService.reanalyse_cv(
+        user_id=current_user["id"], application_id=payload.applicationId, ip=get_client_ip(request)
     )
 
 @router.post("/rate-skills", status_code=status.HTTP_200_OK)

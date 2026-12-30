@@ -14,12 +14,14 @@ from app.core.supabase import supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
 from app.services.ai import AIService
+from app.services.ai.errors import AIServiceError
 
 logger = logging.getLogger("interviews_service")
 
 # A candidate who is still talking when the slot ends may finish; after this the session is closed.
 SESSION_GRACE = timedelta(minutes=30)
 STATUS_REFRESH_SECONDS = 60
+FAILED_EVALUATION = "FAILED"
 AUDIT_LOG_LIMIT = 500
 _next_status_refresh = 0.0
 
@@ -1081,10 +1083,6 @@ class InterviewService:
                 "timeSlot": interview.get("timeSlot")
             }
 
-        if st in scheduled_statuses and start_session == "true":
-            await run_query(supabase_admin.table("interviews").update({"status": InterviewStatus.IN_PROGRESS}).eq("id", interview["id"]))
-            interview["status"] = InterviewStatus.IN_PROGRESS
-
         session_data = _load_json(interview.get("venue"))
 
         if not session_data.get("questions"):
@@ -1092,7 +1090,7 @@ class InterviewService:
             resumes = cand.get("resumes", [])
             cv_text = ""
             if resumes:
-                pd = resumes[0].get("parsedData")
+                pd = max(resumes, key=lambda r: r.get("id") or 0).get("parsedData")
                 cv_text = json.dumps(pd) if isinstance(pd, dict) else str(pd or "")
 
             skills_with_ratings = [
@@ -1116,6 +1114,11 @@ class InterviewService:
                 "answers": []
             }
             await run_query(supabase_admin.table("interviews").update({"venue": json.dumps(session_data)}).eq("id", interview["id"]))
+
+        # Only now, so an interview whose first question could not be generated has not been used up.
+        if st in scheduled_statuses:
+            await run_query(supabase_admin.table("interviews").update({"status": InterviewStatus.IN_PROGRESS}).eq("id", interview["id"]))
+            interview["status"] = InterviewStatus.IN_PROGRESS
 
         return {
             "interviewId": interview["id"],
@@ -1149,7 +1152,7 @@ class InterviewService:
         resumes = cand.get("resumes", [])
         cv_text = ""
         if resumes:
-            pd = resumes[0].get("parsedData")
+            pd = max(resumes, key=lambda r: r.get("id") or 0).get("parsedData")
             cv_text = json.dumps(pd) if isinstance(pd, dict) else str(pd or "")
 
         skills_with_ratings = [
@@ -1167,6 +1170,10 @@ class InterviewService:
                 "answerText": ans.get("answerText", "") if isinstance(ans, dict) else ""
             })
 
+        # Saved first: if the AI fails, the candidate's latest answer is safe and only the question is retried.
+        session_data["answers"] = answers
+        await run_query(supabase_admin.table("interviews").update({"venue": json.dumps(session_data)}).eq("id", interview["id"]))
+
         result = await AIService.generate_video_interview_next_question(
             job_title=application.get("job", {}).get("title", "Position"),
             job_description=application.get("job", {}).get("description", ""),
@@ -1177,7 +1184,6 @@ class InterviewService:
             time_greeting=time_greeting or "Hello"
         )
 
-        session_data["answers"] = answers
         if not result["isFinished"] and result.get("nextQuestion"):
             if result["nextQuestion"] not in session_data.setdefault("questions", []):
                 session_data["questions"].append(result["nextQuestion"])
@@ -1263,7 +1269,9 @@ class InterviewService:
         }
 
     @staticmethod
-    async def _process_video_interview_evaluation_async(interview_id: int, application: dict, interview: dict):
+    async def _process_video_interview_evaluation_async(
+        interview_id: int, application: dict, interview: dict, raise_errors: bool = False
+    ):
         logger.info(f"[BACKGROUND] Starting video interview evaluation for Interview ID {interview_id}...")
         session_data = _load_json(interview.get("venue"))
 
@@ -1271,26 +1279,43 @@ class InterviewService:
         resumes = cand.get("resumes", [])
         cv_text = ""
         if resumes:
-            pd = resumes[0].get("parsedData")
+            pd = max(resumes, key=lambda r: r.get("id") or 0).get("parsedData")
             cv_text = json.dumps(pd) if isinstance(pd, dict) else str(pd or "")
-
-        round1_score = application.get("score") or 0
-        responses = session_data.get("answers", [])
 
         try:
             report = await AIService.evaluate_video_interview(
                 job_title=application.get("job", {}).get("title", "Position"),
                 job_description=application.get("job", {}).get("description", ""),
                 cv_text=cv_text,
-                round1_score=round1_score,
-                responses=responses
+                round1_score=application.get("score") or 0,
+                responses=session_data.get("answers", [])
             )
-            await run_query(supabase_admin.table("interviews").update({
-                "additionalInstructions": json.dumps(report)
-            }).eq("id", interview_id))
-            logger.info(f"[BACKGROUND] Video interview {interview_id} evaluated successfully.")
-        except Exception as err:
-            logger.error(f"[BACKGROUND] Video evaluation failed: {err}")
+        except AIServiceError as err:
+            if raise_errors:
+                raise
+            report = {"evaluationStatus": FAILED_EVALUATION, "errorCode": err.code, "recommendation": "Needs Manual Review"}
+        await run_query(supabase_admin.table("interviews").update({
+            "additionalInstructions": json.dumps(report)
+        }).eq("id", interview_id))
+        logger.info(f"[BACKGROUND] Video interview {interview_id} evaluation finished.")
+
+    @staticmethod
+    async def retry_interview_evaluation(interview_id: int) -> dict:
+        """Evaluate a completed interview whose automatic evaluation failed. An AI failure changes nothing."""
+        res = await run_query(supabase_admin.table("interviews").select("*").eq("id", interview_id).maybe_single())
+        interview = res.data
+        if not interview or interview.get("status") != InterviewStatus.COMPLETED:
+            raise HTTPException(status_code=404, detail="Completed interview not found")
+        report = _load_json(interview.get("additionalInstructions"))
+        if report and report.get("evaluationStatus") not in (FAILED_EVALUATION, "PENDING_RETRY"):
+            raise HTTPException(status_code=409, detail="This interview has already been evaluated")
+        app_res = await run_query(supabase_admin.table("applications").select(
+            "*, candidate:candidates(*, resumes(*)), job:jobs(*)"
+        ).eq("id", interview["applicationId"]).maybe_single())
+        await InterviewService._process_video_interview_evaluation_async(
+            interview_id, app_res.data or {}, interview, raise_errors=True
+        )
+        return {"message": "The interview evaluation is ready."}
 
     @staticmethod
     async def submit_final_decision(application_id: int, status: str, hr_user_id: int, ip: Optional[str] = None) -> dict:

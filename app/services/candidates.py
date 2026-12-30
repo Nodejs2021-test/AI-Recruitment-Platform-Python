@@ -12,6 +12,7 @@ from app.core.supabase import supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
 from app.services.ai import AIService
+from app.services.cv_analysis import analyse_cv, is_current, stored_analysis, try_analyse_cv
 from app.services.resume_files import (
     candidate_metrics,
     read_stored_resume,
@@ -23,11 +24,16 @@ from app.services.resume_files import (
     validate_resume_upload,
     write_temp_file,
 )
-from app.services.skills import save_candidate_skills
+from app.services.skill_names import display_name, skill_key
+from app.services.skills import save_candidate_skills, unique_skill_ratings
 
 logger = logging.getLogger("candidate_service")
 
 NOTE_PREFIX = "Note added: "
+SKILL_REVIEW_PREFIX = "Candidate reviewed the CV skills."
+
+# Generic advice an earlier version stored when the AI was unavailable. It is replaced on the next request.
+PLACEHOLDER_FEEDBACK_START = "- Technical depth in core requirements -> Recommended to build"
 
 CANDIDATE_INTERVIEW_FIELDS = (
     "id", "status", "date", "timeSlot", "timeZone", "startAt", "endAt", "interviewerName",
@@ -78,24 +84,7 @@ class CandidateService:
         if (job.get("status") or JobStatus.OPEN) != JobStatus.OPEN:
             raise HTTPException(status_code=409, detail="This position is no longer accepting applications")
 
-        resume_res = await run_query(supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True))
-        resumes = resume_res.data or []
-        resume = None
-        file_bytes = b""
-        for stored_resume in resumes:
-            try:
-                file_bytes = await asyncio.to_thread(read_stored_resume, stored_resume)
-                resume = stored_resume
-                break
-            except HTTPException as err:
-                if err.status_code != 409:
-                    raise
-                logger.warning(
-                    "Stored resume %s is unavailable for candidate %s",
-                    stored_resume.get("id"),
-                    candidate["id"],
-                )
-
+        resume, file_bytes = await CandidateService._newest_available_resume(candidate["id"])
         if not resume:
             raise HTTPException(
                 status_code=409,
@@ -134,7 +123,7 @@ class CandidateService:
             candidate_id=candidate["id"],
             job=job,
             file_bytes=file_bytes,
-            file_name=resume.get("fileName") or "",
+            resume=resume,
             user_id=user_id,
             ip=ip,
             cand_user=cand_user
@@ -152,17 +141,20 @@ class CandidateService:
         candidate_id: int,
         job: dict,
         file_bytes: bytes,
-        file_name: str,
+        resume: dict,
         user_id: int,
         ip: Optional[str],
         cand_user: Optional[dict]
     ):
         logger.info(f"[BACKGROUND] Starting resume analysis for Application {application_id}...")
-        temp_path = await asyncio.to_thread(write_temp_file, file_bytes, file_name)
-        try:
-            ai_result = await AIService.analyze_resume(temp_path, job)
-        finally:
-            await asyncio.to_thread(remove_temp_file, temp_path)
+        # The CV was normally analysed when it was uploaded; every application uses that same skill list.
+        ai_result = stored_analysis(resume)
+        if not is_current(ai_result):
+            ai_result = await try_analyse_cv(file_bytes, resume.get("fileName") or "")
+            try:
+                await CandidateService._store_analysis(candidate_id, resume["id"], ai_result)
+            except Exception:
+                logger.exception("Could not store the CV analysis of candidate %s", candidate_id)
 
         try:
             skill_names = await save_candidate_skills(candidate_id, ai_result.get("skills"), application_id)
@@ -185,8 +177,10 @@ class CandidateService:
             "newStatus": ApplicationStatus.CV_ANALYZED,
             "changedById": user_id,
             "notes": (
-                f"Resume parsed against job requirements. Extracted: {', '.join(skill_names)}" if skill_names
-                else "No skills could be extracted from the CV. The candidate can add them manually."
+                f"Skills found in the CV: {', '.join(skill_names)}" if skill_names
+                else "The CV could not be analysed automatically. The candidate can retry or add skills manually."
+                if ai_result.get("analysisStatus") == "FAILED"
+                else "No skills were found in the CV. The candidate can add them manually."
             )
         }))
 
@@ -203,6 +197,56 @@ class CandidateService:
         logger.info(f"[BACKGROUND] Application {application_id} analysis complete.")
 
     @staticmethod
+    async def _store_analysis(candidate_id: int, resume_id: int, analysis: dict) -> None:
+        await run_query(supabase_admin.table("resumes").update({
+            "parsedData": json.dumps(analysis)
+        }).eq("id", resume_id))
+        metrics = candidate_metrics(analysis)
+        if metrics:
+            await run_query(supabase_admin.table("candidates").update(metrics).eq("id", candidate_id))
+        await save_candidate_skills(candidate_id, analysis.get("skills"))
+
+    @staticmethod
+    async def _newest_available_resume(candidate_id: int) -> tuple[Optional[dict], bytes]:
+        res = await run_query(supabase_admin.table("resumes").select("*").eq("candidateId", candidate_id).order("id", desc=True))
+        for resume in res.data or []:
+            try:
+                return resume, await asyncio.to_thread(read_stored_resume, resume)
+            except HTTPException as err:
+                if err.status_code != 409:
+                    raise
+                logger.warning("Stored resume %s is unavailable for candidate %s", resume.get("id"), candidate_id)
+        return None, b""
+
+    @staticmethod
+    async def reanalyse_cv(user_id: int, application_id: Optional[int] = None, ip: Optional[str] = None) -> dict:
+        """Run a failed CV analysis again. An AI failure is reported to the caller and changes nothing."""
+        cand_res = await run_query(supabase_admin.table("candidates").select("id").eq("userId", user_id).maybe_single())
+        candidate = cand_res.data
+        if not candidate:
+            raise HTTPException(status_code=404, detail="Candidate profile not found")
+        application = None
+        if application_id is not None:
+            app_res = await run_query(supabase_admin.table("applications").select("id, candidateId, status").eq("id", application_id).maybe_single())
+            application = app_res.data
+            if not application or application.get("candidateId") != candidate["id"]:
+                raise HTTPException(status_code=404, detail="Application not found")
+            if application.get("status") not in RATEABLE_STATUSES:
+                raise HTTPException(status_code=409, detail="Skills can no longer be changed for this application")
+
+        resume, file_bytes = await CandidateService._newest_available_resume(candidate["id"])
+        if not resume:
+            raise HTTPException(status_code=409, detail="No available CV was found. Please upload a new CV.")
+        analysis = stored_analysis(resume)
+        if not is_current(analysis):
+            analysis = await analyse_cv(file_bytes, resume.get("fileName") or "")
+            await CandidateService._store_analysis(candidate["id"], resume["id"], analysis)
+        if application:
+            await save_candidate_skills(candidate["id"], analysis.get("skills"), application["id"])
+        AuditService.log(user_id, "ANALYZE_CV", ip, f"Analysed CV: {resume.get('fileName')}")
+        return {"message": "Your CV was analysed.", "skills": analysis.get("skills") or []}
+
+    @staticmethod
     async def update_candidate_cv(file_bytes: bytes, file_name: str, content_type: str, user_id: int, ip: Optional[str] = None) -> dict:
         file_name, content_type = validate_resume_upload(file_bytes, file_name)
         cand_res = await run_query(supabase_admin.table("candidates").select("*").eq("userId", user_id).maybe_single())
@@ -213,11 +257,7 @@ class CandidateService:
         file_path, file_name, content_type = await asyncio.to_thread(
             store_resume, file_bytes, file_name, candidate["id"]
         )
-        temp_path = await asyncio.to_thread(write_temp_file, file_bytes, file_name)
-        try:
-            ai_result = await AIService.parse_resume(temp_path, file_name)
-        finally:
-            await asyncio.to_thread(remove_temp_file, temp_path)
+        ai_result = await try_analyse_cv(file_bytes, file_name)
 
         try:
             resume_res = await run_query(supabase_admin.table("resumes").insert({
@@ -245,7 +285,7 @@ class CandidateService:
         return {
             "message": (
                 "CV updated and parsed successfully" if ai_result.get("analysisStatus") != "FAILED"
-                else "CV updated. Automatic analysis is currently unavailable."
+                else f"Your CV was saved, but it could not be analysed. {ai_result['errorMessage']}"
             ),
             "parsedData": ai_result
         }
@@ -265,10 +305,21 @@ class CandidateService:
         if application.get("status") not in RATEABLE_STATUSES:
             raise HTTPException(status_code=409, detail="Skills can no longer be changed for this application")
 
-        rated_skills = [{"name": item.skillName, "rating": item.rating} for item in ratings]
-        await run_query(supabase_admin.table("skill_ratings").delete().eq("applicationId", application_id))
-        await run_query(supabase_admin.table("candidate_skills").delete().eq("applicationId", application_id))
+        # Ratings of skills found in the CV come from the CV: lowering one would give easier questions.
+        cv_skills = await CandidateService._cv_skills(application["candidateId"])
+        reviewed = {skill_key(item.skillName): item for item in reversed(ratings)}
+        rated_skills = [
+            {"name": item.skillName, "rating": cv_skills[key]["rating"] if key in cv_skills else item.rating}
+            for key, item in reviewed.items()
+        ]
         await save_candidate_skills(application["candidateId"], rated_skills, application_id)
+        added = [f"{display_name(item.skillName)} ({item.rating}/10)" for key, item in reviewed.items() if key not in cv_skills]
+        removed = [skill["name"] for key, skill in cv_skills.items() if key not in reviewed]
+        review_note = SKILL_REVIEW_PREFIX
+        if added:
+            review_note += f" Added with own rating: {', '.join(added)}."
+        if removed:
+            review_note += f" Removed: {', '.join(removed)}."
 
         previous_status = application.get("status", ApplicationStatus.APPLIED)
         await run_query(supabase_admin.table("applications").update({
@@ -280,7 +331,7 @@ class CandidateService:
             "previousStatus": previous_status,
             "newStatus": ApplicationStatus.SKILL_RATED,
             "changedById": user_id,
-            "notes": "Candidate completed skill self-ratings."
+            "notes": review_note
         }))
 
         AuditService.log(user_id, "RATE_SKILLS", ip, f"Rated skills for application ID: {application_id}")
@@ -288,6 +339,14 @@ class CandidateService:
             "message": "Skills rated successfully",
             "status": ApplicationStatus.SKILL_RATED
         }
+
+    @staticmethod
+    async def _cv_skills(candidate_id: int) -> dict:
+        res = await run_query(supabase_admin.table("resumes").select("id, parsedData").eq("candidateId", candidate_id).order("id", desc=True).limit(1))
+        analysis = stored_analysis(res.data[0] if res.data else None)
+        if not is_current(analysis):
+            return {}
+        return {skill_key(skill["name"]): skill for skill in analysis.get("skills") or []}
 
     @staticmethod
     async def get_candidate_profile(user_id: int) -> dict:
@@ -312,6 +371,9 @@ class CandidateService:
         resumes = profile.get("resumes") or []
         resumes.sort(key=lambda resume: resume.get("id", 0), reverse=True)
         profile["resumes"] = resumes
+        # Ratings that belong to one application are shown with that application, not on the profile.
+        ratings = profile.get("skillRatings") or []
+        profile["skillRatings"] = unique_skill_ratings([r for r in ratings if r.get("applicationId") is None] or ratings)
         profile["resumeAvailable"] = await asyncio.to_thread(CandidateService._annotate_resume_availability, resumes)
         return profile
 
@@ -482,8 +544,9 @@ class CandidateService:
         if not is_rejected:
             raise HTTPException(status_code=400, detail="Feedback is only available for rejected or failed applications")
 
-        if application.get("rejectedFeedback"):
-            return application["rejectedFeedback"]
+        saved_feedback = application.get("rejectedFeedback")
+        if saved_feedback and not saved_feedback.startswith(PLACEHOLDER_FEEDBACK_START):
+            return saved_feedback
 
         job = application.get("job", {})
         job_title = job.get("title", "Position")
@@ -525,16 +588,8 @@ class CandidateService:
             if not candidate:
                 raise HTTPException(status_code=404, detail="Candidate profile not found")
 
-            resume_res = await run_query(supabase_admin.table("resumes").select("*").eq("candidateId", candidate["id"]).order("id", desc=True))
-            file_bytes = None
-            for resume in resume_res.data or []:
-                try:
-                    file_bytes = await asyncio.to_thread(read_stored_resume, resume)
-                    file_name = resume.get("fileName") or ""
-                    break
-                except HTTPException as err:
-                    if err.status_code != 409:
-                        raise
+            resume, file_bytes = await CandidateService._newest_available_resume(candidate["id"])
+            file_name = (resume or {}).get("fileName") or ""
             if not file_bytes:
                 raise HTTPException(
                     status_code=409,
@@ -603,7 +658,11 @@ class CandidateService:
             resumes = candidate.get("resumes") or []
             resumes.sort(key=lambda resume: resume.get("id", 0), reverse=True)
             await asyncio.to_thread(CandidateService._annotate_resume_availability, resumes)
-        application["notes"] = await CandidateService._extract_notes(application.get("statusLogs") or [])
+        application["skillRatings"] = unique_skill_ratings(application.get("skillRatings") or [])
+        logs = sorted(application.get("statusLogs") or [], key=lambda log: log["id"], reverse=True)
+        review = next((log["notes"] for log in logs if (log.get("notes") or "").startswith(SKILL_REVIEW_PREFIX)), "")
+        application["skillReviewNote"] = review[len(SKILL_REVIEW_PREFIX):].strip() or None
+        application["notes"] = await CandidateService._extract_notes(logs)
         return application
 
     @staticmethod

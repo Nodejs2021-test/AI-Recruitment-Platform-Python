@@ -1,7 +1,4 @@
-import logging
-from app.services.ai.client import get_ai_client, MODEL_NAME
-
-logger = logging.getLogger("agent.rejection_feedback")
+from app.services.ai.client import generate_text
 
 async def generate_rejection_feedback(
     job_title: str,
@@ -23,21 +20,8 @@ Avoid any introductory or concluding text. Focus ONLY on key skill gaps and impr
 Format:
 - [Short gap / observation] -> [Concise recommendation]"""
 
-    try:
-        client = get_ai_client()
-        logger.info(f"[AGENT: RejectionFeedback] Generating coaching feedback with {MODEL_NAME}...")
-
-        response = await client.chat.completions.create(
-            model=MODEL_NAME,
-            temperature=0.5,
-            messages=[
-                {"role": "system", "content": "You write constructive career feedback reports for rejected applicants using clean Markdown."},
-                {"role": "user", "content": prompt}
-            ]
-        )
-        return (response.choices[0].message.content or "").strip()
-    except Exception as err:
-        logger.error(f"[AGENT: RejectionFeedback] Feedback generation failed: {err}")
-        return """- Technical depth in core requirements -> Recommended to build end-to-end fullstack projects.
-- Practical problem solving -> Practice timed algorithmic and real-world architecture scenarios.
-- Framework best practices -> Review official documentation and modern coding standards."""
+    return await generate_text(
+        "rejection_feedback",
+        "You write constructive career feedback reports for rejected applicants using clean Markdown.",
+        prompt, temperature=0.5,
+    )

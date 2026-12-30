@@ -216,6 +216,13 @@ async def send_reminder(
         "log": log
     }
 
+@router.post("/{id}/evaluation", status_code=status.HTTP_200_OK)
+async def retry_evaluation(
+    id: int,
+    current_user: dict = Depends(require_role([Roles.HR, Roles.ADMIN]))
+):
+    return await InterviewService.retry_interview_evaluation(interview_id=id)
+
 @router.get("/{id}/reminders", status_code=status.HTTP_200_OK)
 async def get_reminder_logs(
     id: int,

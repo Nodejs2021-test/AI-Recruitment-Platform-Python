@@ -1,10 +1,13 @@
-import logging
 import json
-from typing import List, Dict, Any
-from app.services.ai.client import get_ai_client, MODEL_NAME
-from app.services.ai.parser import clean_and_parse_json
+from typing import Any, Dict, List, Optional
+from app.services.ai.client import generate_json
 
-logger = logging.getLogger("agent.test_report")
+
+def _validate(report: Any) -> Optional[dict]:
+    if not isinstance(report, dict) or not isinstance(report.get("strengths"), list) or not report.get("detailedFeedback"):
+        return None
+    return {**report, "areasForImprovement": report.get("areasForImprovement") or []}
+
 
 async def generate_test_report_analysis(
     job_title: str,
@@ -48,27 +51,6 @@ Return ONLY a valid JSON object matching this schema:
   "detailedFeedback": "Clear 2-3 sentence overview of candidate performance."
 }}"""
 
-    try:
-        client = get_ai_client()
-        logger.info(f"[AGENT: TestReport] Generating test report analysis with {MODEL_NAME}...")
-
-        response = await client.chat.completions.create(
-            model=MODEL_NAME,
-            temperature=0.3,
-            messages=[
-                {"role": "system", "content": "You evaluate test performance and output JSON skill analysis."},
-                {"role": "user", "content": prompt}
-            ]
-        )
-        content = response.choices[0].message.content or "{}"
-        parsed = clean_and_parse_json(content)
-        if isinstance(parsed, dict) and "strengths" in parsed:
-            return parsed
-    except Exception as err:
-        logger.error(f"[AGENT: TestReport] Report analysis generation error: {err}")
-
-    return {
-        "strengths": ["Demonstrated proficiency in core technical concepts."],
-        "areasForImprovement": ["Further practice recommended on missed test questions."],
-        "detailedFeedback": f"Candidate completed technical assessment with an overall score of {final_score}%."
-    }
+    return await generate_json(
+        "test_report", "You evaluate test performance and output JSON skill analysis.", prompt, _validate, temperature=0.3,
+    )

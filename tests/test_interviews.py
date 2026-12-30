@@ -124,3 +124,30 @@ def test_meeting_link_must_be_a_web_address(client):
     body = {"applicationId": 1, "slotId": 1, "interviewerName": "H", "interviewerEmail": "hr@example.com", "meetingLink": "javascript:alert(1)"}
     response = client.post("/api/interviews/schedule", json=body, headers=as_user("hr"))
     assert (response.status_code, response.json()["error"]) == (400, "Enter a meeting link that starts with https://")
+
+
+def test_failed_question_keeps_the_interview_and_the_answer(client, db, interview):
+    interview.update(status="CONFIRMED", startAt=at(-5), endAt=at(55), venue=None)
+    failed = session(client, start="true")
+    assert (failed.status_code, failed.json()["code"], interview["status"]) == (503, "AI_UNAVAILABLE", "CONFIRMED")
+    interview.update(status="IN_PROGRESS", venue=json.dumps({"questions": ["Q1"], "answers": []}))
+    body = {"applicationId": 50, "answers": [{"questionText": "Q1", "answerText": "My answer"}], "timeGreeting": "Hello"}
+    assert client.post("/api/interviews/next-question", json=body, headers=as_user("cand")).status_code == 503
+    saved = json.loads(interview["venue"])
+    assert (saved["questions"], saved["answers"][0]["answerText"]) == (["Q1"], "My answer")
+
+
+def test_failed_evaluation_is_marked_and_can_be_repeated(client, db, interview, background, monkeypatch):
+    interview.update(status="COMPLETED", additionalInstructions=None, venue=json.dumps({"questions": ["Q"], "answers": []}))
+    client.post("/api/interviews/evaluate/50", headers=as_user("cand"))
+    background.run()
+    assert json.loads(interview["additionalInstructions"])["evaluationStatus"] == "FAILED"
+    retry = lambda: client.post("/api/interviews/30/evaluation", headers=as_user("hr"))
+    assert retry().json()["code"] == "AI_UNAVAILABLE"
+
+    async def evaluate(**_kwargs):
+        return json.loads(REPORT)
+    monkeypatch.setattr(AIService, "evaluate_video_interview", staticmethod(evaluate))
+    assert retry().status_code == 200
+    assert json.loads(interview["additionalInstructions"]) == json.loads(REPORT)
+    assert retry().status_code == 409

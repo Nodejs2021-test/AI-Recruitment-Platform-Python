@@ -11,7 +11,12 @@ from app.core.supabase import supabase_admin
 from app.services.audit import AuditService
 from app.services.email import EmailService
 from app.services.ai import AIService
-from app.services.ai.agents.assessment_evaluator import is_answer_correct
+from app.services.ai.agents.assessment_evaluator import grade_answers, is_answer_correct, rate_skills
+from app.services.ai.errors import AIServiceError
+from app.services.cv_analysis import is_current, stored_analysis
+from app.services.question_bank import plan_skills, prepare_questions
+from app.services.skill_names import skill_key
+from app.services.skills import unique_skill_ratings
 
 logger = logging.getLogger("assessments_service")
 
@@ -28,7 +33,9 @@ STARTABLE_STATUSES = (
 
 # Opening the page twice must not create two assessments, and submitting twice must not grade twice.
 _start_locks: Dict[int, asyncio.Lock] = {}
-_assessments_generating: set = set()
+
+# Text an earlier version stored as the report when the AI was unavailable.
+PLACEHOLDER_STRENGTH = "Demonstrated proficiency in core technical concepts."
 
 
 def _parse_time(value: str) -> datetime:
@@ -90,34 +97,54 @@ class AssessmentService:
                 _start_locks.pop(application_id, None)
 
     @staticmethod
-    def _assessment_skills(application: dict) -> List[Dict[str, Any]]:
-        skills_with_ratings = []
-        for sr in (application.get("skill_ratings") or []):
-            if sr.get("rating") and sr.get("rating", 0) > 0:
-                skill_name = sr.get("skill", {}).get("name", "Skill") if isinstance(sr.get("skill"), dict) else "Skill"
-                skills_with_ratings.append({"skill": skill_name, "rating": sr["rating"]})
+    def _question_plan(application: dict) -> List[dict]:
+        """Which skills to test and with how many questions, strongest and most relevant first."""
+        rated = [
+            {"skill": row["skill"]["name"], "rating": row["rating"]}
+            for row in unique_skill_ratings(application.get("skill_ratings") or [])
+            if (row.get("rating") or 0) > 0 and isinstance(row.get("skill"), dict) and row["skill"].get("name")
+        ]
+        required = AssessmentService._required_skills(application.get("job") or {})
+        plan = plan_skills(rated, required, settings.ASSESSMENT_TOTAL_QUESTIONS)
+        if not plan:
+            raise HTTPException(status_code=409, detail="Add at least one skill to your application before starting the assessment")
 
-        if not skills_with_ratings:
-            job_data = application.get("job", {})
-            req_skills = job_data.get("requiredSkills")
-            if isinstance(req_skills, str):
-                try:
-                    job_skills = json.loads(req_skills)
-                except Exception:
-                    job_skills = [s.strip() for s in req_skills.split(",") if s.strip()]
-            elif isinstance(req_skills, list):
-                job_skills = req_skills
-            else:
-                job_skills = ["React", "Python", "SQL"]
+        resumes = sorted((application.get("candidate") or {}).get("resumes") or [], key=lambda r: r.get("id") or 0)
+        analysis = stored_analysis(resumes[-1] if resumes else None)
+        evidence = {skill_key(s["name"]): s.get("evidence") for s in analysis.get("skills") or []} if is_current(analysis) else {}
+        return [{**entry, "evidence": evidence.get(skill_key(entry["skill"])) or ""} for entry in plan]
 
-            skills_with_ratings = [{"skill": s, "rating": 5} for s in (job_skills or ["React"])]
-        return skills_with_ratings
+    @staticmethod
+    async def _new_questions(application: dict, plan: List[dict]) -> List[dict]:
+        candidate = application.get("candidate") or {}
+        resumes = sorted(candidate.get("resumes") or [], key=lambda r: r.get("id") or 0)
+        analysis = stored_analysis(resumes[-1] if resumes else None)
+        return await prepare_questions(
+            plan=plan,
+            experience_years=candidate.get("experienceYears") or None,
+            job_title=(application.get("job") or {}).get("title") or "the position",
+            projects=[p for p in analysis.get("projects") or [] if isinstance(p, str)] if is_current(analysis) else [],
+        )
+
+    @staticmethod
+    def _question_rows(assessment_id: int, questions: List[dict]) -> List[dict]:
+        return [
+            {
+                "assessmentId": assessment_id,
+                "questionText": q["questionText"],
+                "options": json.dumps(q["options"]),
+                "correctAnswer": q["correctAnswer"],
+                "skill": q["skill"],
+                "difficulty": q["difficulty"],
+            }
+            for q in questions
+        ]
 
     @staticmethod
     async def _start_or_resume(application_id: int, user_id: int, ip: Optional[str]) -> dict:
         app_res = await run_query(supabase_admin.table("applications").select("""
             *,
-            candidate:candidates(userId, experienceYears),
+            candidate:candidates(userId, experienceYears, resumes(id, parsedData)),
             job:jobs(*),
             skill_ratings:skill_ratings(*, skill:skills(*))
         """).eq("id", application_id).maybe_single())
@@ -139,18 +166,8 @@ class AssessmentService:
         if application.get("status") not in STARTABLE_STATUSES:
             raise HTTPException(status_code=409, detail="The assessment is not available for this application")
 
-        skills_with_ratings = AssessmentService._assessment_skills(application)
-        exp_years = cand.get("experienceYears") or 0
-        job_ctx = application.get("job")
-
         if existing:
-            existing_questions = sorted(existing.get("questions") or [], key=lambda q: q["id"])
-            # Generation stops if the server restarts, so pick it up again when the candidate returns.
-            AssessmentService._ensure_questions(
-                existing, [q["questionText"] for q in existing_questions], [],
-                skills_with_ratings, exp_years, job_ctx,
-            )
-
+            existing_questions = await AssessmentService._complete_older_test(existing, application)
             answers_res = await run_query(supabase_admin.table("answers").select("*").eq("assessmentId", existing["id"]))
             saved_answers = [
                 {"questionId": a["questionId"], "selectedOption": a["selectedOption"]}
@@ -167,31 +184,14 @@ class AssessmentService:
                 "totalQuestions": existing.get("totalQuestions") or settings.ASSESSMENT_TOTAL_QUESTIONS
             }
 
-        # Fetch previous questions
-        prev_apps_res = await run_query(supabase_admin.table("applications").select("id, assessments(questions(questionText))").eq("candidateId", application["candidateId"]))
-        previous_questions = []
-        for a in (prev_apps_res.data or []):
-            for ass in (a.get("assessments") or []):
-                for q in (ass.get("questions") or []):
-                    qt = q.get("questionText")
-                    if qt:
-                        previous_questions.append(qt)
-
-        first_skill = skills_with_ratings[0]["skill"] if skills_with_ratings else "General Technical"
-
-        # Generate Q1 first so the candidate can begin; it falls back to a standard question if the AI is down.
-        first_q = await AIService.generate_single_question(
-            skills_with_ratings=skills_with_ratings,
-            target_skill=first_skill,
-            question_index=1,
-            previous_questions=previous_questions,
-            experience_years=exp_years,
-            job=job_ctx
-        )
+        # Nothing is stored and no time runs until every question exists. An AI failure ends here, and
+        # the candidate can simply start again.
+        plan = AssessmentService._question_plan(application)
+        questions = await AssessmentService._new_questions(application, plan)
 
         ass_res = await run_query(supabase_admin.table("assessments").insert({
             "applicationId": application_id,
-            "totalQuestions": settings.ASSESSMENT_TOTAL_QUESTIONS,
+            "totalQuestions": len(questions),
             "status": AssessmentStatus.PENDING,
             "startTime": datetime.now(timezone.utc).isoformat()
         }))
@@ -199,14 +199,16 @@ class AssessmentService:
         if not assessment:
             raise HTTPException(status_code=500, detail="Failed to initialize assessment")
 
-        q1_ins = await run_query(supabase_admin.table("questions").insert({
-            "assessmentId": assessment["id"],
-            "questionText": first_q["questionText"],
-            "options": json.dumps(first_q["options"]),
-            "correctAnswer": first_q["correctAnswer"],
-            "skill": first_q["skill"],
-            "difficulty": first_q["difficulty"]
-        }))
+        try:
+            stored = await run_query(supabase_admin.table("questions").insert(
+                AssessmentService._question_rows(assessment["id"], questions)
+            ))
+            if len(stored.data or []) != len(questions):
+                raise HTTPException(status_code=500, detail="Failed to initialize assessment")
+        except Exception:
+            await run_query(supabase_admin.table("questions").delete().eq("assessmentId", assessment["id"]))
+            await run_query(supabase_admin.table("assessments").delete().eq("id", assessment["id"]))
+            raise
 
         await run_query(supabase_admin.table("applications").update({
             "status": ApplicationStatus.ASSESSMENT_PENDING
@@ -217,90 +219,43 @@ class AssessmentService:
             "previousStatus": application.get("status", ApplicationStatus.APPLIED),
             "newStatus": ApplicationStatus.ASSESSMENT_PENDING,
             "changedById": user_id,
-            "notes": "Adaptive assessment initialized with immediate Q1. Background generator started."
+            "notes": "Assessment started. Skills tested: " + ", ".join(f"{e['skill']} ({e['count']})" for e in plan) + "."
         }))
 
         AuditService.log(user_id, "START_ASSESSMENT", ip, f"Started assessment ID: {assessment['id']}")
 
-        if not q1_ins.data:
-            raise HTTPException(status_code=500, detail="Failed to initialize assessment")
-
-        AssessmentService._ensure_questions(
-            assessment, [first_q["questionText"]], previous_questions,
-            skills_with_ratings, exp_years, job_ctx,
-        )
-
         return {
             "assessmentId": assessment["id"],
             "status": ApplicationStatus.ASSESSMENT_PENDING,
-            "questions": [_public_question(q1_ins.data[0])],
+            "questions": [_public_question(q) for q in sorted(stored.data, key=lambda q: q["id"])],
             "savedAnswers": [],
             "startTime": assessment["startTime"],
             "durationMinutes": duration_minutes,
-            "totalQuestions": assessment.get("totalQuestions") or settings.ASSESSMENT_TOTAL_QUESTIONS
+            "totalQuestions": len(questions)
         }
 
     @staticmethod
-    def _ensure_questions(
-        assessment: dict,
-        asked: List[str],
-        previous_questions: List[str],
-        skills_with_ratings: List[Dict[str, Any]],
-        experience_years: int,
-        job_context: Any
-    ) -> None:
-        """Generate the questions that are still missing, unless that is already happening."""
-        assessment_id = assessment["id"]
+    async def _complete_older_test(assessment: dict, application: dict) -> List[dict]:
+        """Questions of a running test. Tests started by an earlier version may still lack some."""
+        questions = sorted(assessment.get("questions") or [], key=lambda q: q["id"])
         total = assessment.get("totalQuestions") or settings.ASSESSMENT_TOTAL_QUESTIONS
-        if len(asked) >= total or assessment_id in _assessments_generating:
-            return
-        _assessments_generating.add(assessment_id)
-        spawn(AssessmentService._generate_remaining_questions_async(
-            assessment_id=assessment_id,
-            total=total,
-            skills_with_ratings=skills_with_ratings,
-            previous_questions=previous_questions + asked,
-            experience_years=experience_years,
-            job_context=job_context
-        ))
-
-    @staticmethod
-    async def _generate_remaining_questions_async(
-        assessment_id: int,
-        total: int,
-        skills_with_ratings: List[Dict[str, Any]],
-        previous_questions: List[str],
-        experience_years: int,
-        job_context: Any
-    ):
-        accumulated = list(previous_questions)
+        if len(questions) >= total:
+            return questions
+        missing = total - len(questions)
         try:
-            # Count again: another run may have finished between the page load and now.
-            stored = await run_query(supabase_admin.table("questions").select("id").eq("assessmentId", assessment_id))
-            first_index = len(stored.data or []) + 1
-            logger.info(f"[BACKGROUND] Generating questions {first_index}..{total} for Assessment ID {assessment_id}...")
-            for index in range(first_index, total + 1):
-                target_skill = skills_with_ratings[(index - 1) % len(skills_with_ratings)].get("skill", "General")
-                q = await AIService.generate_single_question(
-                    skills_with_ratings=skills_with_ratings,
-                    target_skill=target_skill,
-                    question_index=index,
-                    previous_questions=accumulated,
-                    experience_years=experience_years,
-                    job=job_context
-                )
-                accumulated.append(q["questionText"])
-                await run_query(supabase_admin.table("questions").insert({
-                    "assessmentId": assessment_id,
-                    "questionText": q["questionText"],
-                    "options": json.dumps(q["options"]),
-                    "correctAnswer": q["correctAnswer"],
-                    "skill": q["skill"],
-                    "difficulty": q["difficulty"]
-                }))
-            logger.info(f"[BACKGROUND] Assessment {assessment_id}: All questions generated.")
-        finally:
-            _assessments_generating.discard(assessment_id)
+            plan = AssessmentService._question_plan(application)[:missing]
+            share, extra = divmod(missing, len(plan))
+            plan = [{**entry, "count": share + (index < extra)} for index, entry in enumerate(plan)]
+            added = await AssessmentService._new_questions(application, plan)
+        except AIServiceError:
+            if not questions:
+                raise
+            # The candidate keeps the questions that exist; HR reviews an incomplete test.
+            return questions
+        stored = await run_query(supabase_admin.table("questions").insert(
+            AssessmentService._question_rows(assessment["id"], added)
+        ))
+        return questions + sorted(stored.data or [], key=lambda q: q["id"])
 
     @staticmethod
     def _verify_assessment_owner(assessment_id: int, user_id: Optional[int]):
@@ -424,11 +379,16 @@ class AssessmentService:
         if not completed.data:
             raise HTTPException(status_code=400, detail="Assessment already submitted")
 
+        # Ratings per skill are simple arithmetic, so they are saved with the score and never depend on the AI.
+        graded = grade_answers(questions, assessment.get("answers") or [])
+        skill_results = rate_skills(graded)
+        skill_scores = {result["skill"]: round(result["correct"] / result["total"] * 100) for result in skill_results}
+
         # Insert results record
         await run_query(supabase_admin.table("results").insert({
             "applicationId": assessment["applicationId"],
             "finalScore": final_score,
-            "skillScores": json.dumps({"Overall": final_score}),
+            "skillScores": json.dumps(skill_scores),
             "recommendation": recommendation,
             "reportJson": json.dumps({"summary": f"Assessment scored {final_score}%. Correct answers: {correct_count}/{total_questions}"})
         }))
@@ -459,15 +419,37 @@ class AssessmentService:
             job_data=job_data,
             final_score=final_score,
             recommendation=recommendation,
-            new_status=new_status
+            new_status=new_status,
+            graded=graded,
+            skill_scores=skill_scores
         ))
 
         return {
             "message": "Assessment submitted successfully",
             "finalScore": final_score,
             "recommendation": recommendation,
-            "status": new_status
+            "status": new_status,
+            "skillResults": await AssessmentService._skill_results(assessment["applicationId"], skill_results)
         }
+
+    @staticmethod
+    async def _skill_results(application_id: int, tested: List[dict]) -> List[dict]:
+        ratings = await run_query(supabase_admin.table("skill_ratings").select("id, rating, skill:skills(name)").eq("applicationId", application_id))
+        return AssessmentService._combine_skill_results(tested, ratings.data or [])
+
+    @staticmethod
+    def _combine_skill_results(tested: List[dict], rating_rows: List[dict]) -> List[dict]:
+        """Tested rating beside the CV rating, followed by the skills that were not tested."""
+        cv_ratings = {
+            skill_key(row["skill"]["name"]): row for row in unique_skill_ratings(rating_rows) if isinstance(row.get("skill"), dict)
+        }
+        results = [
+            {**result, "cvRating": (cv_ratings.pop(skill_key(result["skill"]), None) or {}).get("rating")} for result in tested
+        ]
+        return results + [
+            {"skill": row["skill"]["name"], "correct": None, "total": 0, "rating": None, "cvRating": row.get("rating")}
+            for row in cv_ratings.values()
+        ]
 
     @staticmethod
     async def _process_assessment_evaluation_and_report_async(
@@ -477,54 +459,67 @@ class AssessmentService:
         job_data: dict,
         final_score: float,
         recommendation: str,
-        new_status: str
+        new_status: str,
+        graded: List[dict],
+        skill_scores: Dict[str, float]
     ):
-        logger.info(f"[BACKGROUND] Running detailed evaluation for Assessment {assessment_id}...")
+        # Emails do not wait for the AI report and are sent even if it fails.
+        cand_user = app_data.get("candidate", {}).get("user", {}) if isinstance(app_data.get("candidate"), dict) else {}
+        cand_name = cand_user.get("fullName", "Candidate")
+        cand_email = cand_user.get("email", "")
+        job_title = job_data.get("title", "Position")
+        if new_status == ApplicationStatus.REJECTED and cand_email:
+            run_in_background(EmailService.send_rejection_email, cand_name, cand_email, job_title)
+        run_in_background(EmailService.send_assessment_completed_email, settings.HR_EMAIL, cand_name, job_title, final_score, recommendation)
+
+        logger.info(f"[BACKGROUND] Writing the AI report for Assessment {assessment_id}...")
         try:
-            skill_ratings_res = await run_query(supabase_admin.table("skill_ratings").select("*, skill:skills(name)").eq("applicationId", assessment["applicationId"]))
-            app_ratings = skill_ratings_res.data or []
-            skills_with_ratings = [
-                {"skill": r.get("skill", {}).get("name", "Skill"), "rating": r.get("rating", 5)}
-                for r in app_ratings
-            ] or [{"skill": "General", "rating": 5}]
+            await AssessmentService._write_ai_report(assessment["applicationId"], job_data, final_score, graded, skill_scores)
+        except AIServiceError as err:
+            await AssessmentService._save_ai_report(assessment["applicationId"], {"analysisStatus": "FAILED", "errorCode": err.code})
+        except Exception:
+            logger.exception(f"[BACKGROUND] Could not write the report for Assessment {assessment_id}")
 
-            evaluation = await AIService.evaluate_assessment(
-                skills_with_ratings=skills_with_ratings,
-                questions=assessment.get("questions", []),
-                answers=assessment.get("answers", [])
-            )
+    @staticmethod
+    async def _write_ai_report(application_id: int, job: dict, final_score: float, graded: List[dict], skill_scores: Dict[str, float]) -> None:
+        ratings = await run_query(supabase_admin.table("skill_ratings").select("id, rating, skill:skills(name)").eq("applicationId", application_id))
+        rated = [
+            {"skill": row["skill"]["name"], "rating": row.get("rating")}
+            for row in unique_skill_ratings(ratings.data or []) if isinstance(row.get("skill"), dict)
+        ]
+        report = await AIService.generate_test_report_analysis(
+            job_title=job.get("title", "Position"),
+            job_description=job.get("description", ""),
+            required_skills=AssessmentService._required_skills(job),
+            cv_skills=[entry["skill"] for entry in rated],
+            skill_ratings=rated,
+            test_results=graded,
+            final_score=final_score,
+            skill_scores=skill_scores
+        )
+        await AssessmentService._save_ai_report(application_id, {**report, "analysisStatus": "COMPLETED"})
 
-            report_analysis = await AIService.generate_test_report_analysis(
-                job_title=job_data.get("title", "Position"),
-                job_description=job_data.get("description", ""),
-                required_skills=AssessmentService._required_skills(job_data),
-                cv_skills=[s["skill"] for s in skills_with_ratings],
-                skill_ratings=skills_with_ratings,
-                test_results=evaluation.get("detailedResults", {}).get("answers", []),
-                final_score=final_score,
-                skill_scores=evaluation.get("skillScores", {})
-            )
+    @staticmethod
+    async def _save_ai_report(application_id: int, report: dict) -> None:
+        latest = await run_query(supabase_admin.table("results").select("id").eq("applicationId", application_id).order("id", desc=True).limit(1))
+        if latest.data:
+            await run_query(supabase_admin.table("results").update({"reportJson": json.dumps(report)}).eq("id", latest.data[0]["id"]))
 
-            # Update results record with deep analysis
-            res_update = await run_query(supabase_admin.table("results").select("id").eq("applicationId", assessment["applicationId"]).order("id", desc=True).limit(1))
-            if res_update.data:
-                await run_query(supabase_admin.table("results").update({
-                    "skillScores": json.dumps(evaluation.get("skillScores", {})),
-                    "reportJson": json.dumps(report_analysis)
-                }).eq("id", res_update.data[0]["id"]))
-
-            cand_user = app_data.get("candidate", {}).get("user", {}) if isinstance(app_data.get("candidate"), dict) else {}
-            cand_name = cand_user.get("fullName", "Candidate")
-            cand_email = cand_user.get("email", "")
-
-            if new_status == ApplicationStatus.REJECTED and cand_email:
-                run_in_background(EmailService.send_rejection_email, cand_name, cand_email, job_data.get("title", "Position"))
-
-            hr_email = settings.HR_EMAIL
-            run_in_background(EmailService.send_assessment_completed_email, hr_email, cand_name, job_data.get("title", "Position"), final_score, recommendation)
-
-        except Exception as err:
-            logger.error(f"[BACKGROUND] Error in evaluation & report processing: {err}")
+    @staticmethod
+    async def retry_ai_report(application_id: int) -> dict:
+        """Write a missing AI report on request. An AI failure is reported to the caller and changes nothing."""
+        res = await run_query(supabase_admin.table("assessments").select(
+            "id, status, score, application:applications(id, job:jobs(*)), questions:questions(*), answers:answers(*)"
+        ).eq("applicationId", application_id).eq("status", AssessmentStatus.COMPLETED).order("id", desc=True).limit(1))
+        assessment = res.data[0] if res.data else None
+        if not assessment:
+            raise HTTPException(status_code=404, detail="Completed assessment not found")
+        graded = grade_answers(assessment.get("questions") or [], assessment.get("answers") or [])
+        scores = {r["skill"]: round(r["correct"] / r["total"] * 100) for r in rate_skills(graded)}
+        await AssessmentService._write_ai_report(
+            application_id, (assessment.get("application") or {}).get("job") or {}, assessment.get("score") or 0, graded, scores
+        )
+        return {"message": "The AI analysis is ready."}
 
     @staticmethod
     async def get_candidate_tests(user_id: int) -> List[dict]:
@@ -632,7 +627,7 @@ class AssessmentService:
         correct_count = sum(1 for q in detailed_questions if q["isCorrect"])
         incorrect_count = answered_count - correct_count
         unanswered_count = total_q - answered_count
-        marks_obtained = correct_count * 10
+        marks_obtained = round(correct_count / max(1, total_q) * 100)
         accuracy = round((correct_count / answered_count) * 100) if answered_count > 0 else 0
 
         skill_scores = {}
@@ -644,12 +639,13 @@ class AssessmentService:
             except Exception:
                 pass
 
-        if not report_analysis or not report_analysis.get("strengths"):
-            report_analysis = {
-                "strengths": ["Demonstrated competency in key skill areas."],
-                "areasForImprovement": ["Review missed test concepts for full coverage."],
-                "detailedFeedback": f"Candidate achieved {application.get('score', 0)}% in the assessment."
-            }
+        has_analysis = bool(report_analysis and report_analysis.get("strengths")) and PLACEHOLDER_STRENGTH not in report_analysis["strengths"]
+        if not has_analysis:
+            report_analysis = {}
+        skill_results = AssessmentService._combine_skill_results(
+            rate_skills(grade_answers(questions, answers)) if assessment and assessment.get("status") == AssessmentStatus.COMPLETED else [],
+            application.get("skillRatings") or []
+        )
 
         cand = application.get("candidate", {})
         cand_user = cand.get("user", {}) if isinstance(cand, dict) else {}
@@ -698,6 +694,7 @@ class AssessmentService:
         }
 
         ai_skill_analysis_obj = {
+            "available": has_analysis,
             "strengths": report_analysis.get("strengths", []),
             "areasForImprovement": report_analysis.get("areasForImprovement", []),
             "detailedFeedback": report_analysis.get("detailedFeedback", "")
@@ -712,6 +709,7 @@ class AssessmentService:
             "aiSkillAnalysis": ai_skill_analysis_obj,
             "questions": detailed_questions,
             "skillScores": skill_scores,
+            "skillResults": skill_results,
             # Flat attributes for backwards-compatibility
             "applicationId": application["id"],
             "candidateName": cand_user.get("fullName", "Candidate"),

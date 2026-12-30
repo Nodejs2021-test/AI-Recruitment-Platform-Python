@@ -6,12 +6,15 @@ import re
 from types import SimpleNamespace
 
 import pytest
+from postgrest.exceptions import APIError
 from fastapi.testclient import TestClient
 
 from app.core import concurrency, security
-from app.services import assessments, audit, auth, candidates, email, interviews, jobs, resume_files, skills
+from app.services import assessments, audit, auth, candidates, email, interviews, jobs, question_bank, resume_files, skills
+from app.services.ai import client as ai_client
+from app.services.ai.errors import AIErrorCode, AIServiceError
 
-MODULES = (security, assessments, audit, auth, candidates, email, interviews, jobs, resume_files, skills)
+MODULES = (security, assessments, audit, auth, candidates, email, interviews, jobs, question_bank, resume_files, skills)
 
 
 class FakeQuery:
@@ -81,6 +84,9 @@ class FakeQuery:
                 keys = (self.conflict or "").split(",")
                 match = next((r for r in rows if all(r.get(k) == item.get(k) for k in keys)), None) \
                     if self.action == "upsert" else None
+                fingerprint = item.get("fingerprint")
+                if fingerprint and any(row.get("fingerprint") == fingerprint for row in rows):
+                    raise APIError({"code": "23505", "message": "duplicate key value"})
                 if match is None:
                     match = {"id": next(self.db.ids)}
                     rows.append(match)
@@ -142,6 +148,11 @@ def reset_state(monkeypatch):
     security._ip_request_map.clear()
     security._user_cache.clear()
     monkeypatch.setattr(interviews, "_next_status_refresh", 0.0)
+    question_bank._claimed_without_table.clear()
+
+    def no_provider():
+        raise AIServiceError(AIErrorCode.UNAVAILABLE, "blocked in tests")
+    monkeypatch.setattr(ai_client, "get_ai_client", no_provider)
 
 
 @pytest.fixture

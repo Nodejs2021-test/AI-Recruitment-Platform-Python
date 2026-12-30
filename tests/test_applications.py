@@ -3,7 +3,9 @@ import json
 import pytest
 
 from app.services import candidates, email
+from app.services import cv_analysis
 from app.services.ai import AIService
+from app.services.ai.errors import AIErrorCode, AIServiceError
 from conftest import as_user
 
 
@@ -75,9 +77,15 @@ def apply_with(client, db, monkeypatch, background, ai_result):
     db.tables["applications"].clear()
     monkeypatch.setattr(candidates, "read_stored_resume", lambda _resume: b"%PDF-1.7")
 
-    async def analyze(_path, _job):
+    async def text(_path):
+        return "CV text"
+
+    async def analyze(_text):
+        if isinstance(ai_result, Exception):
+            raise ai_result
         return ai_result
-    monkeypatch.setattr(AIService, "analyze_resume", staticmethod(analyze))
+    monkeypatch.setattr(cv_analysis, "extract_text", text)
+    monkeypatch.setattr(AIService, "parse_resume", staticmethod(analyze))
     assert client.post("/api/candidates/apply", json={"jobId": 5}, headers=as_user("cand")).status_code == 201
     return db.tables["applications"][0]
 
@@ -88,15 +96,86 @@ def test_application_is_analysed_in_the_background(client, db, application, monk
     assert created["status"] == "APPLIED"
     background.run()
     assert created["status"] == "CV_ANALYZED"
-    assert [row["rating"] for row in db.rows("skill_ratings")] == [8]
+    assert [row["rating"] for row in db.rows("skill_ratings") if row.get("applicationId") == created["id"]] == [8]
     assert outbox[0].to == "cand@example.com"
 
 
 def test_failed_analysis_does_not_invent_skills(client, db, application, monkeypatch, background, outbox):
-    created = apply_with(client, db, monkeypatch, background, {"analysisStatus": "FAILED", "skills": []})
+    created = apply_with(client, db, monkeypatch, background, AIServiceError(AIErrorCode.KEY_INVALID))
     background.run()
     assert created["status"] == "CV_ANALYZED"
     assert db.rows("skill_ratings") == []
+    stored = json.loads(db.rows("resumes")[0]["parsedData"])
+    assert (stored["analysisStatus"], stored["errorCode"]) == ("FAILED", "AI_KEY_INVALID")
+
+
+def cv_with(*skills):
+    return json.dumps({
+        "analysisStatus": "COMPLETED", "analysisVersion": cv_analysis.ANALYSIS_VERSION,
+        "skills": [{"name": name, "rating": rating} for name, rating in skills],
+    })
+
+
+def test_application_reuses_the_analysis_made_at_upload(client, db, application, monkeypatch, background, outbox):
+    created = apply_with(client, db, monkeypatch, background, AIServiceError(AIErrorCode.QUOTA_EXCEEDED))
+    background.pending.pop().close()
+    db.tables["applications"].clear()
+    db.rows("resumes")[0]["parsedData"] = cv_with(("React", 8), ("Docker", 4))
+    client.post("/api/candidates/apply", json={"jobId": 5}, headers={**as_user("cand"), "X-Test": "2"})
+    from app.core import security
+    security._active_requests.clear()
+    client.post("/api/candidates/apply", json={"jobId": 5}, headers=as_user("cand"))
+    background.run()
+    created = db.tables["applications"][0]
+    assert sorted(r["rating"] for r in db.rows("skill_ratings") if r.get("applicationId") == created["id"]) == [4, 8]
+
+
+def test_failed_analysis_can_be_repeated(client, db, application, monkeypatch):
+    db.tables["resumes"] = [{"id": 1, "candidateId": 7, "filePath": "cv.pdf", "fileName": "cv.pdf", "parsedData": "{}"}]
+    monkeypatch.setattr(candidates, "read_stored_resume", lambda _resume: b"%PDF-1.7")
+
+    async def text(_path):
+        return "Python"
+    outcome = [AIServiceError(AIErrorCode.TIMEOUT), {"skills": [{"name": "Python", "rating": 7}]}]
+
+    async def analyze(_text):
+        result = outcome.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+    monkeypatch.setattr(cv_analysis, "extract_text", text)
+    monkeypatch.setattr(AIService, "parse_resume", staticmethod(analyze))
+    retry = lambda token="cand": client.post("/api/candidates/analyze-cv", json={"applicationId": 50}, headers=as_user(token))
+    failed = retry()
+    assert (failed.status_code, failed.json()["code"], db.rows("skill_ratings")) == (504, "AI_TIMEOUT", [])
+    assert retry().status_code == 200
+    assert {r.get("applicationId") for r in db.rows("skill_ratings")} == {None, 50}
+    assert retry("other").status_code == 404
+
+
+def test_cv_ratings_cannot_be_changed_by_the_candidate(client, db, application):
+    db.tables["resumes"] = [{"id": 1, "candidateId": 7, "parsedData": cv_with(("React", 9), ("Docker", 4))}]
+    body = {"applicationId": 50, "ratings": [{"skillName": "React.js", "rating": 1}, {"skillName": "Rust", "rating": 6}]}
+    assert client.post("/api/candidates/rate-skills", json=body, headers=as_user("cand")).status_code == 200
+    names = {s["id"]: s["name"] for s in db.rows("skills")}
+    assert {names[r["skillId"]]: r["rating"] for r in db.rows("skill_ratings")} == {"React": 9, "Rust": 6}
+    note = db.rows("candidate_status_logs")[-1]["notes"]
+    assert "Added with own rating: Rust (6/10)." in note and "Removed: Docker." in note
+
+
+def test_profile_shows_each_skill_once(client, db, application):
+    row = lambda id, name, app: {"id": id, "rating": id, "applicationId": app, "skill": {"name": name}}
+    db.tables["candidates"][0]["skillRatings"] = [row(1, "React", None), row(2, "ReactJS", None), row(3, "React", 50), row(4, "Vue", 51)]
+    ratings = client.get("/api/candidates/profile", headers=as_user("cand")).json()["skillRatings"]
+    assert [(r["id"], r["skill"]["name"]) for r in ratings] == [(2, "ReactJS")]
+
+
+def test_generic_rejection_feedback_is_neither_shown_nor_saved(client, db, application, monkeypatch):
+    application.update(status="REJECTED", rejectedFeedback=candidates.PLACEHOLDER_FEEDBACK_START + " end-to-end projects.")
+    path = "/api/candidates/applications/50/rejection-feedback"
+    before = application["rejectedFeedback"]
+    assert client.get(path, headers=as_user("cand")).json()["code"] == "AI_UNAVAILABLE"
+    assert application["rejectedFeedback"] == before
 
 
 def test_analysis_does_not_undo_an_hr_decision(client, db, application, monkeypatch, background, outbox):

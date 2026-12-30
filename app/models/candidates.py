@@ -4,6 +4,9 @@ from typing import Optional, List, Literal
 class ApplyJobInput(BaseModel):
     jobId: int = Field(..., gt=0)
 
+class AnalyzeCvInput(BaseModel):
+    applicationId: Optional[int] = Field(None, gt=0)
+
 class SkillRatingItem(BaseModel):
     skillName: str = Field(..., min_length=1, max_length=100)
     rating: int = Field(..., ge=1, le=10)

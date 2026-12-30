@@ -128,13 +128,17 @@ def _auth_unavailable(err: Exception) -> HTTPException:
 
 # These dependencies are plain functions on purpose: FastAPI runs them in a worker thread,
 # so their blocking lookups do not stall other requests.
-def get_current_user(credentials: Optional[HTTPAuthorizationCredentials] = Security(security_scheme)) -> dict:
+def get_current_user(
+    request: Request, credentials: Optional[HTTPAuthorizationCredentials] = Security(security_scheme)
+) -> dict:
     if not credentials or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Unauthorized: Missing authorization header"
         )
-    return _resolve_user(credentials.credentials)
+    user = _resolve_user(credentials.credentials)
+    request.state.user_role = user["role"]  # lets error messages fit the audience
+    return user
 
 
 def get_optional_user(credentials: Optional[HTTPAuthorizationCredentials] = Security(security_scheme)) -> Optional[dict]:
