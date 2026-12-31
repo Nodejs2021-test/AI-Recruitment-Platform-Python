@@ -56,7 +56,7 @@ def rate(client, rating=4, token="cand"):
 
 def test_low_ratings_are_stored_as_sent(client, db, application):
     assert rate(client, 4).status_code == 200
-    assert [row["rating"] for row in db.rows("skill_ratings")] == [4]
+    assert [row["rating"] for row in db.rows("skill_ratings") if row.get("applicationId") == 50] == [4]
     assert application["status"] == "SKILL_RATED"
 
 
@@ -153,14 +153,29 @@ def test_failed_analysis_can_be_repeated(client, db, application, monkeypatch):
     assert retry("other").status_code == 404
 
 
-def test_cv_ratings_cannot_be_changed_by_the_candidate(client, db, application):
+def test_own_ratings_are_saved_for_the_application_and_the_profile(client, db, application):
     db.tables["resumes"] = [{"id": 1, "candidateId": 7, "parsedData": cv_with(("React", 9), ("Docker", 4))}]
     body = {"applicationId": 50, "ratings": [{"skillName": "React.js", "rating": 1}, {"skillName": "Rust", "rating": 6}]}
     assert client.post("/api/candidates/rate-skills", json=body, headers=as_user("cand")).status_code == 200
     names = {s["id"]: s["name"] for s in db.rows("skills")}
-    assert {names[r["skillId"]]: r["rating"] for r in db.rows("skill_ratings")} == {"React": 9, "Rust": 6}
+    saved = lambda application_id: {
+        names[r["skillId"]]: r["rating"] for r in db.rows("skill_ratings") if r.get("applicationId") == application_id
+    }
+    assert saved(50) == {"React": 1, "Rust": 6}
+    assert saved(None) == {"React": 1, "Rust": 6, "Docker": 4}
     note = db.rows("candidate_status_logs")[-1]["notes"]
-    assert "Added with own rating: Rust (6/10)." in note and "Removed: Docker." in note
+    assert "Added: Rust." in note and "Not rated: Docker." in note
+
+
+def test_saved_ratings_are_returned_to_the_candidate_and_hr(client, db, application):
+    rating = {"id": 1, "applicationId": 50, "rating": 4, "skill": {"id": 1, "name": "reactjs"}}
+    application["skill_ratings"] = application["skillRatings"] = [rating]
+    application["candidate"] = {"userId": 1, "resumes": [{"id": 1, "candidateId": 7, "filePath": "cv.pdf", "parsedData": cv_with(("React", 9))}]}
+    application["statusLogs"] = [{"id": 1, "newStatus": "SKILL_RATED", "notes": "", "changedById": 1}]
+    mine = client.get("/api/candidates/applications", headers=as_user("cand")).json()[0]
+    assert (mine["skill_ratings"][0]["skill"]["name"], mine["skill_ratings"][0]["rating"]) == ("React", 4)
+    seen = client.get("/api/candidates/applicants/50", headers=as_user("hr")).json()
+    assert (seen["skillRatings"][0]["rating"], seen["skillRatings"][0]["cvRating"], seen["skillsRated"]) == (4, 9, True)
 
 
 def test_profile_shows_each_skill_once(client, db, application):

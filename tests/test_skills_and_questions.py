@@ -64,9 +64,9 @@ def test_strongest_skills_come_first_and_ties_follow_the_job():
     assert [entry["skill"] for entry in plan] == ["Python", "Vue", "A"]
 
 
-def test_a_single_skill_is_completed_with_job_skills():
+def test_only_the_rated_skills_are_tested():
     plan = plan_skills(skills(("React", 8)), ["React.js", "SQL", "Docker"], 10)
-    assert [(entry["skill"], entry["count"]) for entry in plan] == [("React", 4), ("SQL", 3), ("Docker", 3)]
+    assert [(entry["skill"], entry["count"]) for entry in plan] == [("React", 10)]
 
 
 def test_difficulty_follows_rating_and_experience():

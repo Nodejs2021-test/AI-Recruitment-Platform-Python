@@ -305,21 +305,20 @@ class CandidateService:
         if application.get("status") not in RATEABLE_STATUSES:
             raise HTTPException(status_code=409, detail="Skills can no longer be changed for this application")
 
-        # Ratings of skills found in the CV come from the CV: lowering one would give easier questions.
         cv_skills = await CandidateService._cv_skills(application["candidateId"])
         reviewed = {skill_key(item.skillName): item for item in reversed(ratings)}
-        rated_skills = [
-            {"name": item.skillName, "rating": cv_skills[key]["rating"] if key in cv_skills else item.rating}
-            for key, item in reviewed.items()
-        ]
+        rated_skills = [{"name": item.skillName, "rating": item.rating} for item in reviewed.values()]
         await save_candidate_skills(application["candidateId"], rated_skills, application_id)
-        added = [f"{display_name(item.skillName)} ({item.rating}/10)" for key, item in reviewed.items() if key not in cv_skills]
+        # The profile shows the candidate's own ratings too; skills left unrated keep the estimate from the CV.
+        unrated = [skill for key, skill in cv_skills.items() if key not in reviewed]
+        await save_candidate_skills(application["candidateId"], rated_skills + unrated)
+        added = [display_name(item.skillName) for key, item in reviewed.items() if key not in cv_skills]
         removed = [skill["name"] for key, skill in cv_skills.items() if key not in reviewed]
         review_note = SKILL_REVIEW_PREFIX
         if added:
-            review_note += f" Added with own rating: {', '.join(added)}."
+            review_note += f" Added: {', '.join(added)}."
         if removed:
-            review_note += f" Removed: {', '.join(removed)}."
+            review_note += f" Not rated: {', '.join(removed)}."
 
         previous_status = application.get("status", ApplicationStatus.APPLIED)
         await run_query(supabase_admin.table("applications").update({
@@ -508,6 +507,10 @@ class CandidateService:
 
         apps = apps_res.data or []
         for app in apps:
+            app["skill_ratings"] = unique_skill_ratings(app.get("skill_ratings") or [])
+            for row in app["skill_ratings"]:
+                if row.get("skill"):
+                    row["skill"]["name"] = display_name(row["skill"]["name"])
             job = app.get("job")
             if job and isinstance(job.get("requiredSkills"), str):
                 try:
@@ -660,7 +663,13 @@ class CandidateService:
             resumes.sort(key=lambda resume: resume.get("id", 0), reverse=True)
             await asyncio.to_thread(CandidateService._annotate_resume_availability, resumes)
         application["skillRatings"] = unique_skill_ratings(application.get("skillRatings") or [])
+        resumes = (candidate or {}).get("resumes") or []
+        analysis = stored_analysis(resumes[0] if resumes else None)
+        estimates = {skill_key(s["name"]): s["rating"] for s in analysis.get("skills") or []} if is_current(analysis) else {}
+        for row in application["skillRatings"]:
+            row["cvRating"] = estimates.get(skill_key((row.get("skill") or {}).get("name") or ""))
         logs = sorted(application.get("statusLogs") or [], key=lambda log: log["id"], reverse=True)
+        application["skillsRated"] = any(log.get("newStatus") == ApplicationStatus.SKILL_RATED for log in logs)
         review = next((log["notes"] for log in logs if (log.get("notes") or "").startswith(SKILL_REVIEW_PREFIX)), "")
         application["skillReviewNote"] = review[len(SKILL_REVIEW_PREFIX):].strip() or None
         application["notes"] = await CandidateService._extract_notes(logs)

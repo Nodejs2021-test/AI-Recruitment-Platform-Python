@@ -73,9 +73,8 @@ def plan_skills(skills: List[Dict[str, Any]], required: List[str], total: int) -
     """Share `total` questions between the strongest skills: [{skill, rating, count}], strongest first."""
     wanted = {skill_key(name) for name in required}
     ranked = sorted(skills, key=lambda s: (-s["rating"], skill_key(s["skill"]) not in wanted, s["skill"].lower()))
-    if len(ranked) < 2:
-        # One skill alone would not say much, so the job's own requirements complete the test.
-        known = {skill_key(s["skill"]) for s in ranked}
+    if not ranked:
+        known: set = set()
         for name in required:
             if skill_key(name) not in known:
                 known.add(skill_key(name))

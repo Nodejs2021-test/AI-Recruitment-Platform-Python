@@ -145,6 +145,17 @@ def test_failed_generation_starts_nothing_and_can_be_repeated(client, db, runnin
     assert len(start(client).json()["questions"]) == 10
 
 
+def test_rating_oneself_below_the_cv_does_not_make_the_test_easier(client, db, running, monkeypatch):
+    fake_generator(monkeypatch)
+    db.tables["assessments"].clear()
+    analysis = {"analysisStatus": "COMPLETED", "analysisVersion": 2, "skills": [{"name": "Python", "rating": 10}, {"name": "SQL", "rating": 9}]}
+    application = db.rows("applications")[0]
+    application.update(status="SKILL_RATED", skill_ratings=[{"rating": 2, "skill": {"name": "Python"}}])
+    application["candidate"]["resumes"] = [{"id": 1, "parsedData": json.dumps(analysis)}]
+    asked = start(client).json()["questions"]
+    assert {(q["skill"], q["difficulty"]) for q in asked} == {("Python", "Hard")}  # SQL was not rated, so it is not tested
+
+
 def test_questions_that_cannot_be_stored_leave_no_test_behind(client, db, running, monkeypatch):
     db.tables["assessments"].clear()
     db.rows("applications")[0]["status"] = "SKILL_RATED"
@@ -167,7 +178,7 @@ def test_skill_ratings_come_from_the_answers(client, db, running, background, ou
         {"id": 1, "applicationId": 50, "rating": 8, "skill": {"name": "Python"}}, {"id": 2, "applicationId": 50, "rating": 3, "skill": {"name": "Docker"}},
     ]
     results = submit(client).json()["skillResults"]
-    assert [(r["skill"], r["correct"], r["total"], r["rating"], r["cvRating"]) for r in results] == [
+    assert [(r["skill"], r["correct"], r["total"], r["rating"], r["candidateRating"]) for r in results] == [
         ("Python", 3, 6, 5.0, 8), ("SQL", 1, 4, 2.5, None), ("Docker", None, 0, None, 3),
     ]
     assert json.loads(db.rows("results")[0]["skillScores"]) == {"Python": 50, "SQL": 25}

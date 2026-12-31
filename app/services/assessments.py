@@ -111,8 +111,13 @@ class AssessmentService:
 
         resumes = sorted((application.get("candidate") or {}).get("resumes") or [], key=lambda r: r.get("id") or 0)
         analysis = stored_analysis(resumes[-1] if resumes else None)
-        evidence = {skill_key(s["name"]): s.get("evidence") for s in analysis.get("skills") or []} if is_current(analysis) else {}
-        return [{**entry, "evidence": evidence.get(skill_key(entry["skill"])) or ""} for entry in plan]
+        from_cv = {skill_key(s["name"]): s for s in analysis.get("skills") or []} if is_current(analysis) else {}
+        for entry in plan:
+            cv_skill = from_cv.get(skill_key(entry["skill"])) or {}
+            entry["evidence"] = cv_skill.get("evidence") or ""
+            # Sets the difficulty: rating oneself below the CV must not lead to easier questions.
+            entry["rating"] = max(entry["rating"], cv_skill.get("rating") or 0)
+        return plan
 
     @staticmethod
     async def _new_questions(application: dict, plan: List[dict]) -> List[dict]:
@@ -439,16 +444,16 @@ class AssessmentService:
 
     @staticmethod
     def _combine_skill_results(tested: List[dict], rating_rows: List[dict]) -> List[dict]:
-        """Tested rating beside the CV rating, followed by the skills that were not tested."""
-        cv_ratings = {
+        """Test result beside the candidate's own rating, followed by the skills that were not tested."""
+        own_ratings = {
             skill_key(row["skill"]["name"]): row for row in unique_skill_ratings(rating_rows) if isinstance(row.get("skill"), dict)
         }
         results = [
-            {**result, "cvRating": (cv_ratings.pop(skill_key(result["skill"]), None) or {}).get("rating")} for result in tested
+            {**result, "candidateRating": (own_ratings.pop(skill_key(result["skill"]), None) or {}).get("rating")} for result in tested
         ]
         return results + [
-            {"skill": row["skill"]["name"], "correct": None, "total": 0, "rating": None, "cvRating": row.get("rating")}
-            for row in cv_ratings.values()
+            {"skill": row["skill"]["name"], "correct": None, "total": 0, "rating": None, "candidateRating": row.get("rating")}
+            for row in own_ratings.values()
         ]
 
     @staticmethod
