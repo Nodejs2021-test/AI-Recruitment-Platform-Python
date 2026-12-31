@@ -1,9 +1,5 @@
-import logging
 from typing import List, Dict, Any
-from app.services.ai.client import get_ai_client, MODEL_NAME
-from app.services.ai.parser import clean_and_parse_json
-
-logger = logging.getLogger("agent.video_interview_generator")
+from app.services.ai.client import generate_json
 
 class VideoInterviewGeneratorAgent:
     @staticmethod
@@ -68,66 +64,20 @@ Return ONLY a valid JSON object:
   "isFinished": false
 }}"""
 
-        try:
-            client = get_ai_client()
-            logger.info(f"[AGENT: VideoInterviewGenerator] Generating turn {len(history) + 1} with {MODEL_NAME}...")
+        asked = {str(turn.get("questionText") or "").strip().lower() for turn in history}
 
-            response = await client.chat.completions.create(
-                model=MODEL_NAME,
-                temperature=0.4,
-                messages=[
-                    {"role": "system", "content": "You are a warm, professional human interviewer. Return pure JSON only."},
-                    {"role": "user", "content": prompt}
-                ]
-            )
-            content = response.choices[0].message.content or "{}"
-            parsed = clean_and_parse_json(content)
-            if isinstance(parsed, dict) and parsed.get("nextQuestion"):
-                return {
-                    "acknowledgement": parsed.get("acknowledgement", ""),
-                    "nextQuestion": parsed.get("nextQuestion", ""),
-                    "isFinished": bool(parsed.get("isFinished", False))
-                }
-        except Exception as err:
-            logger.error(f"[AGENT: VideoInterviewGenerator] Dynamic question generation error: {err}")
+        def validate(turn):
+            question = str(turn.get("nextQuestion") or "").strip() if isinstance(turn, dict) else ""
+            finished = isinstance(turn, dict) and turn.get("isFinished") is True
+            if not question or (question.lower() in asked and not finished):
+                return None
+            return {
+                "acknowledgement": str(turn.get("acknowledgement") or ""),
+                "nextQuestion": question,
+                "isFinished": finished,
+            }
 
-        fallbacks = [
-            f"{time_greeting}! Thanks for making the time today. I'm your AI-assisted interviewer for this {job_title} role. To get started, could you tell me a bit about yourself and your background?",
-            "Great. Roughly how many projects have you worked on so far, and what kind of projects were they?",
-            "Out of all of those, which one was the most challenging for you, and what made it so tough?",
-            "Okay, so what were the biggest difficulties you actually ran into on that project?",
-            "And how did you go about solving those challenges?",
-            "Tell me a bit more about your own role there. What were you personally responsible for?",
-            "Which technologies did you use on that project, and why did you pick those over the alternatives?",
-            f"Last one from me. Could you write out or walk me through the code and logic you'd use for a core piece of a {job_title} project?",
-        ]
-
-        idx = len(history)
-        is_finished = idx >= len(fallbacks) - 1
-        ack = "Got it, that's helpful to know." if idx > 0 else ""
-        next_q = fallbacks[idx] if idx < len(fallbacks) else "That's all the questions I have. Thank you for your time today!"
-
-        return {
-            "acknowledgement": ack,
-            "nextQuestion": next_q,
-            "isFinished": is_finished
-        }
-
-    @staticmethod
-    async def generate_questions(
-        job_title: str,
-        job_description: str,
-        cv_text: str,
-        skills_with_ratings: List[Dict[str, Any]],
-        round1_score: float
-    ) -> List[str]:
-        return [
-            f"So, to get us started, can you tell me a little about yourself and how you got into working as a {job_title}?",
-            "That's great. Roughly how many projects have you worked on so far, and what kind of projects were they?",
-            "Out of all of those, which one was the most challenging for you, and what made it so tough?",
-            "Okay, so what were the biggest difficulties you actually ran into on that project?",
-            "And how did you go about solving those challenges?",
-            "Tell me a bit more about your own role there. What were you personally responsible for?",
-            "Which technologies did you use on that project, and why did you pick those over the alternatives?",
-            f"Last one from me. Could you write out or walk me through the code and logic you'd use for a core piece of a {job_title} project?",
-        ]
+        return await generate_json(
+            "interview_question", "You are a warm, professional human interviewer. Return pure JSON only.",
+            prompt, validate, temperature=0.4,
+        )

@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the tests in the development image
+        run: |
+          docker build --target dev -t backend-dev .
+          docker run --rm -e SUPABASE_URL=http://127.0.0.1:9 -e SUPABASE_SERVICE_ROLE_KEY=a.b.c -e GEMINI_API_KEY=test backend-dev python -m pytest -q
+      - name: Build the production image
+        run: docker build --target production .

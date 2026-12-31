@@ -1,16 +1,24 @@
-import logging
-from app.services.ai.client import get_ai_client, MODEL_NAME
-from app.services.ai.extractor import extract_text_from_file
-from app.services.ai.parser import clean_and_parse_json
+from fastapi import HTTPException
+from app.services.ai.client import generate_json
+from app.services.ai.extractor import extract_text
 
-logger = logging.getLogger("agent.resume_optimizer")
+
+def _validate_match(result):
+    if not isinstance(result, dict) or not isinstance(result.get("matchPercentage"), (int, float)):
+        return None
+    lists = {key: result.get(key) if isinstance(result.get(key), list) else [] for key in ("missingSkills", "keywords", "suggestions")}
+    return {**result, **lists, "matchPercentage": min(100, max(0, round(result["matchPercentage"])))}
+
+
+def _validate_resume(resume):
+    complete = isinstance(resume, dict) and resume.get("summary") and isinstance(resume.get("skills"), list)
+    return resume if complete else None
+
 
 async def analyze_and_match_resume(file_path: str, job_description: str) -> dict:
-    raw_text = extract_text_from_file(file_path)
-    client = get_ai_client()
-
-    logger.info(f"[AGENT: ResumeOptimizer] Matching CV against JD using {MODEL_NAME}...")
-
+    raw_text = await extract_text(file_path)
+    if not raw_text:
+        raise HTTPException(status_code=422, detail="No text could be read from this CV. Try a text-based PDF or DOCX file.")
     prompt = f"""You are an expert AI recruiter and ATS (Applicant Tracking System) specialist. Compare the candidate's resume text against the provided Job Description (JD) text.
 Calculate the match percentage (0 to 100), identify missing key skills, find important keywords that are missing or required, and formulate bulleted improvement suggestions for the candidate's CV to pass ATS screens.
 
@@ -31,35 +39,13 @@ Job Description:
 Candidate Resume:
 {raw_text}"""
 
-    try:
-        response = await client.chat.completions.create(
-            model=MODEL_NAME,
-            temperature=0.2,
-            messages=[
-                {"role": "system", "content": "You evaluate resumes against job descriptions. Pure JSON only."},
-                {"role": "user", "content": prompt}
-            ]
-        )
-        content = response.choices[0].message.content or "{}"
-        match_result = clean_and_parse_json(content)
-        return {
-            **match_result,
-            "originalResumeText": raw_text
-        }
-    except Exception as err:
-        logger.error(f"[AGENT: ResumeOptimizer] Match analysis failed: {err}")
-        return {
-            "matchPercentage": 50,
-            "missingSkills": ["Core Job Skills"],
-            "keywords": ["Technical Proficiency"],
-            "suggestions": ["Align your experience bullet points with the job requirements."],
-            "originalResumeText": raw_text
-        }
+    result = await generate_json(
+        "resume_match", "You evaluate resumes against job descriptions. Pure JSON only.", prompt, _validate_match,
+    )
+    return {**result, "originalResumeText": raw_text}
+
 
 async def generate_optimized_resume(job_description: str, original_resume_text: str) -> dict:
-    client = get_ai_client()
-    logger.info(f"[AGENT: ResumeOptimizer] Generating ATS-optimized resume using {MODEL_NAME}...")
-
     prompt = f"""You are an expert resume writer and ATS optimization specialist.
 Tailor the candidate's original resume to match the requirements and keywords of the provided Job Description (JD).
 Your task is to rewrite and restructure the resume to make it highly ATS-compliant and attractive to recruiters, incorporating relevant skills, experience descriptions, and action verbs from the JD, while keeping it honest to the candidate's background.
@@ -106,29 +92,7 @@ Job Description:
 Original Resume Content:
 {original_resume_text}"""
 
-    try:
-        response = await client.chat.completions.create(
-            model=MODEL_NAME,
-            temperature=0.3,
-            messages=[
-                {"role": "system", "content": "You are an AI resume optimizer that outputs clean, structured resume JSON only."},
-                {"role": "user", "content": prompt}
-            ]
-        )
-        content = response.choices[0].message.content or "{}"
-        return clean_and_parse_json(content)
-    except Exception as err:
-        logger.error(f"[AGENT: ResumeOptimizer] Resume optimization failed: {err}")
-        return {
-            "personalInfo": {
-                "fullName": "Candidate",
-                "email": "",
-                "phoneNumber": "",
-                "location": ""
-            },
-            "summary": "Experienced software professional with demonstrated history in modern applications.",
-            "skills": ["Software Engineering", "Problem Solving", "System Design"],
-            "experience": [],
-            "projects": [],
-            "education": []
-        }
+    return await generate_json(
+        "resume_optimizer", "You are an AI resume optimizer that outputs clean, structured resume JSON only.",
+        prompt, _validate_resume, temperature=0.3,
+    )

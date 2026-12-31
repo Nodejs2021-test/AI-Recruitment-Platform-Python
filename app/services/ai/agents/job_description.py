@@ -1,16 +1,18 @@
-import logging
-from app.services.ai.client import get_ai_client, MODEL_NAME
-from app.services.ai.extractor import extract_text_from_file
-from app.services.ai.parser import clean_and_parse_json
+from fastapi import HTTPException
+from app.services.ai.client import generate_json
+from app.services.ai.extractor import extract_text
 
-logger = logging.getLogger("agent.job_description")
+_REQUIRED_FIELDS = ("title", "description")
+
+
+def _validate(job):
+    return job if isinstance(job, dict) and all(job.get(field) for field in _REQUIRED_FIELDS) else None
+
 
 async def parse_job_description(file_path: str) -> dict:
-    raw_text = extract_text_from_file(file_path)
-    client = get_ai_client()
-    
-    logger.info(f"[AGENT: JobDescription] Extracting JD details using {MODEL_NAME}...")
-
+    raw_text = await extract_text(file_path)
+    if not raw_text:
+        raise HTTPException(status_code=422, detail="No text could be read from this document. Try a text-based PDF or DOCX file.")
     prompt = f"""You are an expert HR Recruitment Assistant. Parse the following job description and extract the details into a structured JSON format matching exactly the schema below.
 If a piece of information is missing, infer a sensible default or leave it empty if inapplicable.
 Make sure 'requiredSkills' is a comma-separated string of the most relevant tools/technologies.
@@ -29,26 +31,8 @@ JSON Schema required:
 Job Description:
 {raw_text}"""
 
-    try:
-        response = await client.chat.completions.create(
-            model=MODEL_NAME,
-            temperature=0.2,
-            messages=[
-                {"role": "system", "content": "You are an AI that extracts Job Descriptions into JSON. Pure JSON only, no markdown wrappers."},
-                {"role": "user", "content": prompt}
-            ]
-        )
-        content = response.choices[0].message.content or "{}"
-        return clean_and_parse_json(content)
-    except Exception as err:
-        logger.error(f"[AGENT: JobDescription] JD parsing failed: {err}")
-        return {
-            "title": "Software Engineer",
-            "department": "Engineering",
-            "experienceRequired": "3+ years",
-            "employmentType": "Full-time",
-            "location": "Remote",
-            "salaryRange": "Negotiable",
-            "description": raw_text[:500] if raw_text else "Job description extracted.",
-            "requiredSkills": "React, Python, SQL"
-        }
+    return await generate_json(
+        "job_description",
+        "You are an AI that extracts Job Descriptions into JSON. Pure JSON only, no markdown wrappers.",
+        prompt, _validate,
+    )

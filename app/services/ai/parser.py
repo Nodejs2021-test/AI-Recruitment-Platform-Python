@@ -20,8 +20,8 @@ def clean_and_parse_json(content: str):
     try:
         return json.loads(sanitized)
     except Exception as err:
-        logger.error(f"[clean_and_parse_json] JSON parse failed: {err}")
-        logger.error(f"[clean_and_parse_json] Raw content: {content}")
+        # The content itself can hold CV details, so only its size is logged.
+        logger.warning("JSON parse failed at position %s of %s characters", getattr(err, "pos", "?"), len(content))
         # Secondary fallback: find first [ or { to last ] or }
         match = re.search(r'(\{.*\}|\[.*\])', sanitized, re.DOTALL)
         if match:
