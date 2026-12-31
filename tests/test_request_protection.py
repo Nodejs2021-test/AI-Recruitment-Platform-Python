@@ -4,8 +4,8 @@ import time
 import httpx
 
 from app.core import concurrency, security
-from app.services.jobs import JobService
-from conftest import as_user
+from app.services.job_service import JobService
+from tests.conftest import as_user
 
 ORIGIN = "http://localhost:5174"
 
@@ -94,6 +94,6 @@ def test_user_cache_expires(client, db, monkeypatch):
 def test_signing_in_again_at_once_is_not_a_duplicate(client, monkeypatch):
     def offline():
         raise ConnectionError("offline")
-    monkeypatch.setattr("app.services.auth.create_supabase_auth_client", offline)
+    monkeypatch.setattr("app.services.auth_service.create_supabase_auth_client", offline)
     bodies = [client.post("/api/auth/login", json={"email": "a@example.com", "password": "same"}) for _ in range(2)]
     assert [response.status_code for response in bodies] == [503, 503]

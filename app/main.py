@@ -7,18 +7,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 import logging
 
-from app.core.config import settings
-from app.core.supabase import ensure_resumes_bucket_exists
 from app.core.concurrency import shutdown_background_workers
+from app.core.config import settings
+from app.core.database import ensure_resumes_bucket_exists
 from app.core.security import (
     build_request_key, check_and_set_duplicate, check_rate_limit, get_client_ip, release_request_key
 )
+from app.routers.assessments import router as assessments_router
+from app.routers.auth import router as auth_router
+from app.routers.candidates import router as candidates_router
+from app.routers.interviews import router as interviews_router
+from app.routers.jobs import router as jobs_router
 from app.services.ai.errors import AIServiceError
-from app.api.auth import router as auth_router
-from app.api.jobs import router as jobs_router
-from app.api.candidates import router as candidates_router
-from app.api.assessments import router as assessments_router
-from app.api.interviews import router as interviews_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - [%(levelname)s] - %(name)s - %(message)s")
 logger = logging.getLogger("app")

@@ -2,7 +2,7 @@ import logging
 from typing import Any, Optional
 
 from app.services.ai.client import generate_json
-from app.services.skill_names import display_name, is_mentioned, known_skills_in, listed_skills_in, skill_key
+from app.utils.skill_names import display_name, is_mentioned, known_skills_in, listed_skills_in, skill_key
 
 logger = logging.getLogger("ai")
 

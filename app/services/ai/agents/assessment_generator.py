@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from app.services.ai.agents.assessment_evaluator import normalize_answer_string
 from app.services.ai.client import generate_json
-from app.services.skill_names import skill_key
+from app.utils.skill_names import skill_key
 
 OPTION_COUNT = 4
 _SYSTEM = "You write and review technical assessment questions. Return pure JSON only."

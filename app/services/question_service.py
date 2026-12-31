@@ -8,11 +8,11 @@ from typing import Any, Dict, List, Optional
 
 from postgrest.exceptions import APIError
 
-from app.core.concurrency import fetch_all, run_query
-from app.core.supabase import supabase_admin
+from app.core.concurrency import fetch_all
+from app.repositories.assessment_repository import question_history_repository, question_repository
 from app.services.ai import AIService
 from app.services.ai.errors import AIErrorCode, AIServiceError
-from app.services.skill_names import skill_key, spellings
+from app.utils.skill_names import skill_key, spellings
 
 logger = logging.getLogger("question_bank")
 
@@ -96,11 +96,11 @@ async def _earlier_questions(skills: List[str]) -> Dict[str, List[dict]]:
     keys = sorted({skill_key(skill) for skill in skills})
     earlier: Dict[str, List[dict]] = {key: [] for key in keys}
     # Assessment questions are read too, because they may predate the history table.
-    for row in await fetch_all(lambda: supabase_admin.table("questions").select("questionText, skill").in_("skill", names).order("id")):
+    for row in await fetch_all(lambda: question_repository.table().select("questionText, skill").in_("skill", names).order("id")):
         earlier.setdefault(skill_key(row["skill"]), []).append(row)
     try:
         for row in await fetch_all(
-            lambda: supabase_admin.table("question_history").select("questionText, skillKey, topic").in_("skillKey", keys).order("id")
+            lambda: question_history_repository.table().select("questionText, skillKey, topic").in_("skillKey", keys).order("id")
         ):
             earlier.setdefault(row["skillKey"], []).append(row)
     except APIError as error:
@@ -113,12 +113,12 @@ async def _earlier_questions(skills: List[str]) -> Dict[str, List[dict]]:
 async def _claim(question: dict) -> bool:
     """Reserve a question for one assessment. The unique fingerprint decides between simultaneous requests."""
     try:
-        await run_query(supabase_admin.table("question_history").insert({
+        await question_history_repository.insert({
             "fingerprint": fingerprint(question["questionText"]),
             "skillKey": skill_key(question["skill"]),
             "topic": question.get("topic") or None,
             "questionText": question["questionText"],
-        }))
+        })
     except APIError as error:
         if error.code == "23505":
             return False

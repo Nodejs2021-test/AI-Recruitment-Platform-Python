@@ -1,10 +1,10 @@
 from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, HTTPException, status
 from pydantic import ValidationError
 from typing import Optional
-from app.models.auth import RegisterInput, LoginInput, RefreshTokenInput, ForgotPasswordInput, ChangePasswordInput
-from app.services.auth import AuthService
-from app.services.resume_files import MAX_RESUME_SIZE_BYTES, validate_resume_upload
 from app.core.security import get_bearer_token, get_current_user, get_client_ip
+from app.schemas.auth import RegisterInput, LoginInput, RefreshTokenInput, ForgotPasswordInput, ChangePasswordInput
+from app.services.auth_service import AuthService
+from app.utils.resume_files import MAX_RESUME_SIZE_BYTES, validate_resume_upload
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 

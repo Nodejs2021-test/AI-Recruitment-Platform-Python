@@ -6,7 +6,7 @@ from email.mime.text import MIMEText
 import re
 import logging
 from app.core.config import settings
-from app.core.supabase import supabase_admin
+from app.repositories.audit_repository import email_log_repository
 
 logger = logging.getLogger("email")
 
@@ -62,7 +62,7 @@ class EmailService:
     @staticmethod
     def _record(to: str, subject: str, body: str, status: str) -> None:
         try:
-            supabase_admin.table("email_logs").insert({
+            email_log_repository.table().insert({
                 "recipient": to,
                 "subject": subject[:255],
                 "body": body,

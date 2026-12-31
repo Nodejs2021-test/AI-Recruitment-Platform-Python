@@ -11,7 +11,7 @@ from urllib.parse import unquote, urlsplit
 from fastapi import HTTPException
 
 from app.core.config import settings
-from app.core.supabase import ensure_resumes_bucket_exists, supabase_admin
+from app.core.database import ensure_resumes_bucket_exists, supabase_admin
 
 logger = logging.getLogger("resume_files")
 

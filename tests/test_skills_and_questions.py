@@ -8,8 +8,8 @@ from app.services.ai import AIService
 from app.services.ai.agents.resume_parser import consolidate_skills
 from app.services.ai.errors import AIErrorCode, AIServiceError
 from app.services.ai.extractor import extract_text_from_file
-from app.services.question_bank import difficulty_for, is_repeat, plan_skills, prepare_questions
-from app.services.skills import save_candidate_skills
+from app.services.question_service import difficulty_for, is_repeat, plan_skills, prepare_questions
+from app.services.skill_service import save_candidate_skills
 
 CV = """Jane Doe
 Technical Skills

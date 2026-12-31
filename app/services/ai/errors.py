@@ -5,7 +5,7 @@ from typing import Optional
 import openai
 
 from app.core.config import settings
-from app.core.constants import Roles
+from app.models.enums import Roles
 
 
 class AIErrorCode:

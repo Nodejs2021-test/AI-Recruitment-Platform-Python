@@ -12,7 +12,7 @@ from app.services.ai import client as ai_client
 from app.services.ai import parser
 from app.services.ai.agents import job_description, resume_optimizer
 from app.services.ai.errors import AIServiceError
-from conftest import as_user
+from tests.conftest import as_user
 
 KEY = "AIzaSyFakeKeyForTests1234567890"
 REQUEST = httpx.Request("POST", "https://example.test")

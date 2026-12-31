@@ -6,16 +6,19 @@ from fastapi import HTTPException
 from supabase_auth.errors import AuthApiError, AuthError, AuthRetryableError
 from app.core.concurrency import run_in_background, run_query, spawn
 from app.core.config import settings
-from app.core.constants import Roles
+from app.core.database import create_supabase_auth_client, supabase_admin
 from app.core.security import find_user_by_email, forget_token, get_cached_user
-from app.core.supabase import create_supabase_auth_client, supabase_admin
-from app.services.audit import AuditService
-from app.services.email import EmailService
-from app.services.cv_analysis import try_analyse_cv
-from app.services.resume_files import (
+from app.models.enums import Roles
+from app.repositories.base import Repository
+from app.repositories.candidate_repository import candidate_repository, resume_repository
+from app.repositories.user_repository import role_repository, user_repository
+from app.services.audit_service import AuditService
+from app.services.cv_analysis_service import try_analyse_cv
+from app.services.skill_service import save_candidate_skills
+from app.utils.email import EmailService
+from app.utils.resume_files import (
     candidate_metrics, remove_stored_resume, store_resume, validate_resume_upload
 )
-from app.services.skills import save_candidate_skills
 
 logger = logging.getLogger("auth_service")
 
@@ -43,22 +46,20 @@ class AuthService:
             raise HTTPException(status_code=400, detail={"error": "Email is already in use", "field": "email"})
 
         # 2. Check if phone number already in use
-        existing_phone = await run_query(supabase_admin.table("users").select("id").eq("phoneNumber", phone_number).maybe_single())
-        if existing_phone and existing_phone.data:
+        existing_phone = await user_repository.find_one("id", phoneNumber=phone_number)
+        if existing_phone:
             raise HTTPException(status_code=400, detail={"error": "Phone number is already in use", "field": "phoneNumber"})
 
-        role_res = await run_query(supabase_admin.table("roles").select("id").eq("name", Roles.CANDIDATE).maybe_single())
-        role_data = role_res.data if role_res else None
+        role_data = await role_repository.find_one("id", name=Roles.CANDIDATE)
         if not role_data:
             try:
-                await run_query(supabase_admin.table("roles").insert({
+                await role_repository.insert({
                     "name": Roles.CANDIDATE,
                     "description": "Job Applicant",
-                }))
+                })
             except Exception:
                 logger.exception("Could not initialize the candidate role")
-            role_res = await run_query(supabase_admin.table("roles").select("id").eq("name", Roles.CANDIDATE).maybe_single())
-            role_data = role_res.data if role_res else None
+            role_data = await role_repository.find_one("id", name=Roles.CANDIDATE)
         if not role_data:
             raise HTTPException(
                 status_code=500,
@@ -104,35 +105,35 @@ class AuthService:
         candidate = None
         file_path = ""
         try:
-            user_res = await run_query(supabase_admin.table("users").insert({
+            user_res = await user_repository.insert({
                 "email": email,
                 "fullName": full_name,
                 "phoneNumber": phone_number,
                 "roleId": role_data["id"]
-            }))
-            new_user = user_res.data[0] if user_res.data else None
+            })
+            new_user = user_res[0] if user_res else None
             if not new_user:
                 raise HTTPException(status_code=500, detail="Failed to save user profile")
 
-            cand_res = await run_query(supabase_admin.table("candidates").insert({
+            cand_res = await candidate_repository.insert({
                 "userId": new_user["id"],
                 "membershipType": membership_type
-            }))
-            candidate = cand_res.data[0] if cand_res.data else None
+            })
+            candidate = cand_res[0] if cand_res else None
             if not candidate:
                 raise HTTPException(status_code=500, detail="Failed to create candidate profile")
 
             file_path, file_name, content_type = await asyncio.to_thread(
                 store_resume, file_bytes, file_name, candidate["id"]
             )
-            resume_res = await run_query(supabase_admin.table("resumes").insert({
+            resume_res = await resume_repository.insert({
                 "candidateId": candidate["id"],
                 "filePath": file_path,
                 "fileName": file_name,
                 "fileType": content_type,
                 "parsedData": json.dumps({"analysisStatus": "PENDING", "skills": []})
-            }))
-            if not resume_res.data:
+            })
+            if not resume_res:
                 raise HTTPException(status_code=500, detail="Could not save resume details.")
         except Exception:
             await AuthService._undo_registration(auth_user.id, new_user, candidate, file_path)
@@ -150,7 +151,7 @@ class AuthService:
         # 6. Async background AI parsing
         spawn(AuthService._process_register_resume_parsing_async(
             candidate_id=candidate["id"],
-            resume_id=resume_res.data[0]["id"],
+            resume_id=resume_res[0]["id"],
             file_bytes=file_bytes,
             file_name=file_name
         ))
@@ -186,7 +187,7 @@ class AuthService:
             if not row:
                 continue
             try:
-                await run_query(supabase_admin.table(table).delete().eq("id", row["id"]))
+                await run_query(Repository(table).table().delete().eq("id", row["id"]))
             except Exception:
                 logger.exception("Could not remove %s row after registration failure", table)
         try:
@@ -199,13 +200,13 @@ class AuthService:
         logger.info(f"[BACKGROUND] Starting resume parsing for new candidate ID {candidate_id}...")
         ai_result = await try_analyse_cv(file_bytes, file_name)
 
-        await run_query(supabase_admin.table("resumes").update({
+        await resume_repository.update({
             "parsedData": json.dumps(ai_result)
-        }).eq("id", resume_id))
+        }, id=resume_id)
 
         metrics = candidate_metrics(ai_result)
         if metrics:
-            await run_query(supabase_admin.table("candidates").update(metrics).eq("id", candidate_id))
+            await candidate_repository.update(metrics, id=candidate_id)
         await save_candidate_skills(candidate_id, ai_result.get("skills"))
 
     @staticmethod
@@ -237,8 +238,7 @@ class AuthService:
 
         role_name = user_profile.get("roles", {}).get("name") if isinstance(user_profile.get("roles"), dict) else "CANDIDATE"
 
-        cand_res = await run_query(supabase_admin.table("candidates").select("id, membershipType").eq("userId", user_profile["id"]).maybe_single())
-        candidate = cand_res.data if cand_res else None
+        candidate = await candidate_repository.find_one("id, membershipType", userId=user_profile["id"])
 
         AuditService.log(user_profile["id"], "LOGIN", ip, f"User logged in with role {role_name}")
 

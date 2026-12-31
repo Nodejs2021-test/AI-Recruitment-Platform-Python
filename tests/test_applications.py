@@ -2,11 +2,12 @@ import json
 
 import pytest
 
-from app.services import candidates, email
-from app.services import cv_analysis
+from app.services import application_service, candidate_service
+from app.services import cv_analysis_service as cv_analysis
+from app.utils import email
 from app.services.ai import AIService
 from app.services.ai.errors import AIErrorCode, AIServiceError
-from conftest import as_user
+from tests.conftest import as_user
 
 
 @pytest.fixture
@@ -75,7 +76,7 @@ def test_ratings_are_validated_and_owned(client, application):
 def apply_with(client, db, monkeypatch, background, ai_result):
     db.tables["resumes"] = [{"id": 1, "candidateId": 7, "filePath": "cv.pdf", "fileName": "cv.pdf"}]
     db.tables["applications"].clear()
-    monkeypatch.setattr(candidates, "read_stored_resume", lambda _resume: b"%PDF-1.7")
+    monkeypatch.setattr(candidate_service, "read_stored_resume", lambda _resume: b"%PDF-1.7")
 
     async def text(_path):
         return "CV text"
@@ -132,7 +133,7 @@ def test_application_reuses_the_analysis_made_at_upload(client, db, application,
 
 def test_failed_analysis_can_be_repeated(client, db, application, monkeypatch):
     db.tables["resumes"] = [{"id": 1, "candidateId": 7, "filePath": "cv.pdf", "fileName": "cv.pdf", "parsedData": "{}"}]
-    monkeypatch.setattr(candidates, "read_stored_resume", lambda _resume: b"%PDF-1.7")
+    monkeypatch.setattr(candidate_service, "read_stored_resume", lambda _resume: b"%PDF-1.7")
 
     async def text(_path):
         return "Python"
@@ -197,7 +198,7 @@ def test_profile_states_the_result_of_the_cv_analysis(client, db, application, p
 
 
 def test_generic_rejection_feedback_is_neither_shown_nor_saved(client, db, application, monkeypatch):
-    application.update(status="REJECTED", rejectedFeedback=candidates.PLACEHOLDER_FEEDBACK_START + " end-to-end projects.")
+    application.update(status="REJECTED", rejectedFeedback=application_service.PLACEHOLDER_FEEDBACK_START + " end-to-end projects.")
     path = "/api/candidates/applications/50/rejection-feedback"
     before = application["rejectedFeedback"]
     assert client.get(path, headers=as_user("cand")).json()["code"] == "AI_UNAVAILABLE"
@@ -230,7 +231,7 @@ def test_resume_download_is_limited_to_owner_and_hr(client, db, application, mon
         "id": 1, "candidateId": 7, "candidate": {"userId": 1}, "filePath": "cv.pdf",
         "fileName": "my cv é.pdf", "fileType": "application/pdf",
     }]
-    monkeypatch.setattr(candidates, "read_stored_resume", lambda _resume: b"%PDF-1.7")
+    monkeypatch.setattr(candidate_service, "read_stored_resume", lambda _resume: b"%PDF-1.7")
     path = "/api/candidates/resumes/1/download"
     assert client.get(path).status_code == 401
     assert client.get(path, headers=as_user("other")).status_code == 404

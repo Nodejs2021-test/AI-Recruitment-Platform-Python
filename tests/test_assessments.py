@@ -6,9 +6,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.services.ai import AIService
-from app.services.ai.errors import AIErrorCode, AIServiceError
 from app.services.ai.agents.assessment_generator import validate_question
-from conftest import as_user
+from app.services.ai.errors import AIErrorCode, AIServiceError
+from tests.conftest import as_user
 
 
 def minutes_ago(minutes):

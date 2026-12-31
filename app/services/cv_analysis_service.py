@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from app.services.ai import AIService
 from app.services.ai.errors import AIServiceError
 from app.services.ai.extractor import extract_text
-from app.services.resume_files import remove_temp_file, write_temp_file
+from app.utils.resume_files import remove_temp_file, write_temp_file
 
 # Raised when extraction changes, so CVs analysed by an older version are read again.
 ANALYSIS_VERSION = 2

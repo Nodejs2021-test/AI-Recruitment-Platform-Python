@@ -1,8 +1,9 @@
 from typing import Any, List, Optional
 
 from app.core.concurrency import fetch_all, run_query
-from app.core.supabase import supabase_admin
-from app.services.skill_names import display_name, skill_key
+from app.repositories.base import Repository
+from app.repositories.skill_repository import skill_repository
+from app.utils.skill_names import display_name, skill_key
 
 
 DEFAULT_RATING = 5
@@ -36,7 +37,7 @@ def unique_skill_ratings(rows: List[dict]) -> List[dict]:
 async def _skill_ids(names: List[str]) -> dict:
     """Ids of existing skill records, matched on meaning rather than spelling. Missing ones are created."""
     async def stored() -> dict:
-        rows = await fetch_all(lambda: supabase_admin.table("skills").select("id, name").order("id"))
+        rows = await fetch_all(lambda: skill_repository.table().select("id, name").order("id"))
         by_key: dict = {}
         for row in rows:
             key = skill_key(row["name"])
@@ -48,7 +49,7 @@ async def _skill_ids(names: List[str]) -> dict:
     known = await stored()
     missing = [name for name in names if skill_key(name) not in known]
     if missing:
-        await run_query(supabase_admin.table("skills").upsert(
+        await run_query(skill_repository.table().upsert(
             [{"name": name} for name in missing], on_conflict="name", ignore_duplicates=True
         ))
         known = await stored()
@@ -69,9 +70,9 @@ async def save_candidate_skills(candidate_id: int, skills: Any, application_id: 
     rated = [{**base, "skillId": skill_id, "rating": ratings[name]} for name, skill_id in ids.items()]
 
     for table, rows in (("candidate_skills", links), ("skill_ratings", rated)):
-        previous = supabase_admin.table(table).delete().eq("candidateId", candidate_id)
+        previous = Repository(table).table().delete().eq("candidateId", candidate_id)
         await run_query(
             previous.eq("applicationId", application_id) if application_id is not None else previous.is_("applicationId", "null")
         )
-        await run_query(supabase_admin.table(table).insert(rows))
+        await run_query(Repository(table).table().insert(rows))
     return list(ids)

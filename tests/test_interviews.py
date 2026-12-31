@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.services.ai import AIService
-from conftest import as_user
+from tests.conftest import as_user
 
 REPORT = json.dumps({"technicalKnowledge": "3/10", "recommendation": "Not Recommended"})
 
@@ -61,7 +61,7 @@ def test_reminder_never_sends_or_replaces_the_evaluation(client, interview, outb
 
 
 def test_unsent_reminder_is_reported(client, interview, monkeypatch):
-    from app.services.email import EmailService
+    from app.utils.email import EmailService
     monkeypatch.setattr(EmailService, "_send_mail", staticmethod(lambda *_a, **_k: False))
     assert client.post("/api/interviews/30/reminder", json={}, headers=as_user("hr")).json()["log"]["status"] == "FAILED"
 

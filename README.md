@@ -14,20 +14,36 @@ High-performance asynchronous Python backend built with **FastAPI**, **Pydantic 
   - Resume Optimizer & ATS Matcher Agent
   - Dynamic 8-Turn Video Interview Generator Agent
   - Video Interview Evaluator Agent
-- **Supabase Integration**: Shares the exact same Supabase database (`https://hnijdkzpwgtakhmjjpeh.supabase.co`), Auth, and Storage bucket (`resumes`).
+- **Supabase Integration**: Shares the exact same Supabase database, Auth, and Storage bucket (`resumes`).
 - **Asynchronous Background Processing**: Non-blocking background tasks for resume parsing, adaptive question streaming, and AI evaluation.
 - **Security & Reliability**: JWT Bearer verification, role-based access control (`ADMIN`, `HR`, `CANDIDATE`), rate limiting, request deduplication, and HTTP security headers.
+
+## Project Structure
+```
+app/
+  main.py          FastAPI app, middleware and error handlers
+  core/            settings, Supabase client, security, concurrency helpers
+  models/          status and role values stored in the database
+  schemas/         request validation (Pydantic)
+  routers/         HTTP endpoints, no business rules
+  services/        business rules; services/ai holds the Gemini agents
+  repositories/    database access, one file per area
+  utils/           email, CV files, skill names, parsing
+tests/             pytest suite on an in-memory database
+migrations/        SQL to run in the Supabase SQL Editor, in order
+```
+A request goes router -> service -> repository. Services never use the Supabase client for table queries directly.
 
 ## Setup & Running Locally
 
 ### 1. Requirements
-Ensure Python 3.10+ is installed:
+Ensure Python 3.11+ is installed:
 ```bash
 python -m pip install -r requirements.txt
 ```
 
 ### 2. Environment Variables
-The `.env` file is already configured with your project's Supabase, Gemini, and SMTP credentials. If Gemini rejects `GEMINI_API_KEY`, the server log shows `AI_KEY_INVALID`: create a new key in Google AI Studio, replace the value and restart the server. The rest of the platform keeps working meanwhile.
+Copy `.env.example` to `.env` and fill in the Supabase, Gemini and SMTP values. If Gemini rejects `GEMINI_API_KEY`, the server log shows `AI_KEY_INVALID`: create a new key in Google AI Studio, replace the value and restart the server. The rest of the platform keeps working meanwhile.
 
 ### 3. Supabase Schema
 For a new database, apply the root `supabase_schema.sql` before starting the API. For an existing database, apply `migrations/phase1_schema_sync.sql` from the repository root in the Supabase SQL Editor before deploying the interview approval workflow. This migration adds timezone-aware interview fields and the database uniqueness indexes used to prevent double bookings. Then apply `migrations/phase2_lookup_indexes.sql` (faster lookups) and `migrations/phase3_question_history.sql` (keeps assessment questions unique across candidates).
@@ -48,7 +64,7 @@ python -m uvicorn app.main:app --port 8001 --reload
 
 ### 5. Run the Tests
 ```bash
-python -m pip install pytest
+python -m pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 The tests use an in-memory database and never contact Supabase, Gemini or SMTP.

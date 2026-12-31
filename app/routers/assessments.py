@@ -1,9 +1,10 @@
 from fastapi import APIRouter, Depends, Request, Query, status
 from typing import Optional
-from app.models.assessments import StartAssessmentInput, SaveAnswerInput, SubmitAssessmentInput
-from app.services.assessments import AssessmentService
-from app.core.constants import Roles
 from app.core.security import require_role, get_current_user, get_client_ip
+from app.models.enums import Roles
+from app.schemas.assessments import StartAssessmentInput, SaveAnswerInput, SubmitAssessmentInput
+from app.services.assessment_report_service import AssessmentReportService
+from app.services.assessment_service import AssessmentService
 
 router = APIRouter(prefix="/api/assessments", tags=["assessments"])
 
@@ -60,7 +61,7 @@ async def submit_assessment(
 
 @router.get("/candidate/tests", status_code=status.HTTP_200_OK)
 async def get_candidate_tests(current_user: dict = Depends(require_role([Roles.CANDIDATE]))):
-    tests = await AssessmentService.get_candidate_tests(user_id=current_user["id"])
+    tests = await AssessmentReportService.get_candidate_tests(user_id=current_user["id"])
     return {"tests": tests}
 
 @router.get("/report/{applicationId}", status_code=status.HTTP_200_OK)
@@ -68,7 +69,7 @@ async def get_test_report(
     applicationId: int,
     current_user: dict = Depends(get_current_user)
 ):
-    return await AssessmentService.get_test_report(
+    return await AssessmentReportService.get_test_report(
         application_id=applicationId,
         requesting_user_id=current_user["id"],
         requesting_user_role=current_user.get("role")
@@ -79,7 +80,7 @@ async def retry_report_analysis(
     applicationId: int,
     current_user: dict = Depends(require_role([Roles.HR, Roles.ADMIN]))
 ):
-    return await AssessmentService.retry_ai_report(application_id=applicationId)
+    return await AssessmentReportService.retry_ai_report(application_id=applicationId)
 
 @router.get("/admin/tests", status_code=status.HTTP_200_OK)
 async def get_admin_tests(
@@ -97,5 +98,5 @@ async def get_admin_tests(
         "passFail": passFail,
         "minScore": minScore
     }
-    tests = await AssessmentService.get_admin_tests_list(filters=filters)
+    tests = await AssessmentReportService.get_admin_tests_list(filters=filters)
     return {"tests": tests}

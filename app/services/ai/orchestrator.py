@@ -1,11 +1,11 @@
-from app.services.ai.agents.resume_parser import parse_resume
-from app.services.ai.agents.job_description import parse_job_description
 from app.services.ai.agents.assessment_generator import review_questions, write_questions
-from app.services.ai.agents.test_report import generate_test_report_analysis
+from app.services.ai.agents.job_description import parse_job_description
 from app.services.ai.agents.rejection_feedback import generate_rejection_feedback
 from app.services.ai.agents.resume_optimizer import analyze_and_match_resume, generate_optimized_resume
-from app.services.ai.agents.video_interview_generator import VideoInterviewGeneratorAgent
+from app.services.ai.agents.resume_parser import parse_resume
+from app.services.ai.agents.test_report import generate_test_report_analysis
 from app.services.ai.agents.video_interview_evaluator import VideoInterviewEvaluatorAgent
+from app.services.ai.agents.video_interview_generator import VideoInterviewGeneratorAgent
 
 class AIService:
     parse_resume = staticmethod(parse_resume)

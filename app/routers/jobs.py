@@ -1,10 +1,10 @@
 from fastapi import APIRouter, Depends, Request, UploadFile, File, Query, status
 from typing import Optional
-from app.models.jobs import CreateJobInput, UpdateJobInput
-from app.services.jobs import JobService
-from app.services.resume_files import MAX_RESUME_SIZE_BYTES
-from app.core.constants import Roles
 from app.core.security import require_role, get_optional_user, get_client_ip
+from app.models.enums import Roles
+from app.schemas.jobs import CreateJobInput, UpdateJobInput
+from app.services.job_service import JobService
+from app.utils.resume_files import MAX_RESUME_SIZE_BYTES
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 

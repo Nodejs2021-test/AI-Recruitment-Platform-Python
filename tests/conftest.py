@@ -3,18 +3,26 @@ import asyncio
 import copy
 import itertools
 import re
+import sys
 from types import SimpleNamespace
 
 import pytest
 from postgrest.exceptions import APIError
 from fastapi.testclient import TestClient
 
-from app.core import concurrency, security
-from app.services import assessments, audit, auth, candidates, email, interviews, jobs, question_bank, resume_files, skills
+from app.core import security
+from app.main import app
+from app.services import interview_session_service, question_service
 from app.services.ai import client as ai_client
 from app.services.ai.errors import AIErrorCode, AIServiceError
+from app.utils.email import EmailService
 
-MODULES = (security, assessments, audit, auth, candidates, email, interviews, jobs, question_bank, resume_files, skills)
+
+def replace_everywhere(monkeypatch, name, value):
+    """Patch a name in every application module that imported it."""
+    for module_name, module in list(sys.modules.items()):
+        if module_name.startswith("app.") and hasattr(module, name):
+            monkeypatch.setattr(module, name, value)
 
 
 class FakeQuery:
@@ -147,8 +155,8 @@ def reset_state(monkeypatch):
     security._active_requests.clear()
     security._ip_request_map.clear()
     security._user_cache.clear()
-    monkeypatch.setattr(interviews, "_next_status_refresh", 0.0)
-    question_bank._claimed_without_table.clear()
+    monkeypatch.setattr(interview_session_service, "_next_status_refresh", 0.0)
+    question_service._claimed_without_table.clear()
 
     def no_provider():
         raise AIServiceError(AIErrorCode.UNAVAILABLE, "blocked in tests")
@@ -158,16 +166,12 @@ def reset_state(monkeypatch):
 @pytest.fixture
 def db(monkeypatch):
     fake = FakeDb()
-    for module in MODULES:
-        if hasattr(module, "supabase_admin"):
-            monkeypatch.setattr(module, "supabase_admin", fake)
+    replace_everywhere(monkeypatch, "supabase_admin", fake)
 
     def run_now(func, *args, **kwargs):
         func(*args, **kwargs)
 
-    for module in MODULES + (concurrency,):
-        if hasattr(module, "run_in_background"):
-            monkeypatch.setattr(module, "run_in_background", run_now)
+    replace_everywhere(monkeypatch, "run_in_background", run_now)
     return fake
 
 
@@ -179,7 +183,7 @@ def outbox(monkeypatch):
         sent.append(SimpleNamespace(to=to, subject=subject, html=html, log_body=log_body))
         return True
 
-    monkeypatch.setattr(email.EmailService, "_send_mail", staticmethod(send))
+    monkeypatch.setattr(EmailService, "_send_mail", staticmethod(send))
     return sent
 
 
@@ -187,8 +191,7 @@ def outbox(monkeypatch):
 def background(monkeypatch):
     """Collect background coroutines so a test decides when they run."""
     pending = []
-    for module in (assessments, auth, candidates, interviews):
-        monkeypatch.setattr(module, "spawn", pending.append)
+    replace_everywhere(monkeypatch, "spawn", pending.append)
 
     async def run_all():
         while pending:
@@ -201,7 +204,6 @@ def background(monkeypatch):
 
 @pytest.fixture
 def client(db):
-    from app.main import app
     db.tables["users"] = [
         {"id": 1, "email": "cand@example.com", "fullName": "Cand One", "phoneNumber": "1", "roles": {"name": "CANDIDATE"}},
         {"id": 2, "email": "other@example.com", "fullName": "Cand Two", "phoneNumber": "2", "roles": {"name": "CANDIDATE"}},

@@ -1,3 +1,4 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List
 import os
@@ -7,8 +8,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 class Settings(BaseSettings):
     PORT: int = 8000
-    JWT_SECRET: str = ""
-    JWT_REFRESH_SECRET: str = ""
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587
     SMTP_USER: str = ""
@@ -24,24 +23,14 @@ class Settings(BaseSettings):
 
     SUPABASE_URL: str
     SUPABASE_SERVICE_ROLE_KEY: str
-    DATABASE_URL: str = ""
-    DIRECT_URL: str = ""
     GEMINI_API_KEY: str
-    RESEND_API_KEY: str = ""
     FRONTEND_URL: str = "http://localhost:5174"
     ALLOWED_ORIGINS: str = "http://localhost:5173,http://localhost:5174,http://127.0.0.1:5173,http://127.0.0.1:5174"
 
-    def model_post_init(self, __context):
-        if isinstance(self.SUPABASE_URL, str):
-            self.SUPABASE_URL = self.SUPABASE_URL.strip("\"' ")
-        if isinstance(self.SUPABASE_SERVICE_ROLE_KEY, str):
-            self.SUPABASE_SERVICE_ROLE_KEY = self.SUPABASE_SERVICE_ROLE_KEY.strip("\"' ")
-        if isinstance(self.GEMINI_API_KEY, str):
-            self.GEMINI_API_KEY = self.GEMINI_API_KEY.strip("\"' ")
-        if isinstance(self.DATABASE_URL, str):
-            self.DATABASE_URL = self.DATABASE_URL.strip("\"' ")
-        if isinstance(self.FRONTEND_URL, str):
-            self.FRONTEND_URL = self.FRONTEND_URL.strip("\"' ")
+    @field_validator("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "GEMINI_API_KEY", "FRONTEND_URL")
+    @classmethod
+    def _strip_quotes(cls, value: str) -> str:
+        return value.strip("\"' ")
 
     @property
     def origins_list(self) -> List[str]:

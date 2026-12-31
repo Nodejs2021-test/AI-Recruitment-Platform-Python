@@ -4,8 +4,8 @@ import pytest
 from supabase_auth.errors import AuthApiError
 
 from app.core import security
-from app.services import auth
-from conftest import as_user
+from app.services import auth_service as auth
+from tests.conftest import as_user
 
 PDF = {"resume": ("cv.pdf", b"%PDF-1.7\nresume", "application/pdf")}
 FORM = {"fullName": "New Person", "email": "New.Person@Example.com", "phoneNumber": "1234567890", "password": "longenough"}

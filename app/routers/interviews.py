@@ -1,13 +1,14 @@
 from fastapi import APIRouter, Depends, Request, Query, status
 from typing import Optional
-from app.models.interviews import (
+from app.core.security import require_role, get_client_ip
+from app.models.enums import Roles
+from app.schemas.interviews import (
     SubmitSlotsInput, BookInterviewInput, SendReminderInput,
     NextQuestionInput, SubmitSessionInput, FinalDecisionInput,
     InterviewDecisionInput, AlternativeInterviewSlotInput
 )
-from app.services.interviews import InterviewService
-from app.core.constants import Roles
-from app.core.security import require_role, get_client_ip
+from app.services.interview_service import InterviewService
+from app.services.interview_session_service import InterviewSessionService
 
 router = APIRouter(prefix="/api/interviews", tags=["interviews"])
 
@@ -41,7 +42,7 @@ async def get_session(
     start: Optional[str] = Query(None),
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
-    return await InterviewService.get_interview_session(
+    return await InterviewSessionService.get_interview_session(
         application_id=applicationId,
         greeting=greeting,
         start_session=start,
@@ -53,7 +54,7 @@ async def next_question(
     payload: NextQuestionInput,
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
-    return await InterviewService.generate_next_question(
+    return await InterviewSessionService.generate_next_question(
         application_id=payload.applicationId,
         answers=payload.answers,
         time_greeting=payload.timeGreeting,
@@ -65,7 +66,7 @@ async def submit_session(
     payload: SubmitSessionInput,
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
-    return await InterviewService.submit_interview_answers(
+    return await InterviewSessionService.submit_interview_answers(
         application_id=payload.applicationId,
         answers=payload.answers,
         user_id=current_user["id"]
@@ -78,7 +79,7 @@ async def evaluate_interview(
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
     ip = get_client_ip(request)
-    return await InterviewService.evaluate_interview(
+    return await InterviewSessionService.evaluate_interview(
         application_id=applicationId,
         ip=ip,
         hr_user_id=current_user["id"],
@@ -221,7 +222,7 @@ async def retry_evaluation(
     id: int,
     current_user: dict = Depends(require_role([Roles.HR, Roles.ADMIN]))
 ):
-    return await InterviewService.retry_interview_evaluation(interview_id=id)
+    return await InterviewSessionService.retry_interview_evaluation(interview_id=id)
 
 @router.get("/{id}/reminders", status_code=status.HTTP_200_OK)
 async def get_reminder_logs(

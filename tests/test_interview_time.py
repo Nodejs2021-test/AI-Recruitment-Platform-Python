@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi import HTTPException
 
-from app.services.interviews import _resolve_slot
+from app.services.interview_service import _resolve_slot
 
 
 def test_resolve_slot_stores_timezone_as_utc_instants():

@@ -1,5 +1,5 @@
 from app.core.concurrency import run_in_background
-from app.core.supabase import supabase_admin
+from app.repositories.audit_repository import audit_log_repository
 from typing import Optional
 import logging
 
@@ -13,7 +13,7 @@ class AuditService:
     @staticmethod
     def _write(user_id: Optional[int], action: str, ip_address: Optional[str], details: Optional[str]):
         try:
-            supabase_admin.table("audit_logs").insert({
+            audit_log_repository.table().insert({
                 "userId": user_id,
                 "action": action,
                 "ipAddress": ip_address,

@@ -1,7 +1,8 @@
 from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from supabase_auth.errors import AuthError, AuthRetryableError
-from app.core.supabase import supabase_admin
+from app.core.database import supabase_admin
+from app.repositories.user_repository import user_repository
 from typing import List, Optional
 import hashlib
 import logging
@@ -69,11 +70,11 @@ def get_client_ip(request: Request) -> str:
 def find_user_by_email(email: str, columns: str) -> Optional[dict]:
     """Look up a profile by email. Accounts created before emails were normalised may be mixed-case."""
     normalized = email.strip().lower()
-    result = supabase_admin.table("users").select(columns).eq("email", normalized).maybe_single().execute()
+    result = user_repository.table().select(columns).eq("email", normalized).maybe_single().execute()
     if result and result.data:
         return result.data
     pattern = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    result = supabase_admin.table("users").select(columns).ilike("email", pattern).limit(1).execute()
+    result = user_repository.table().select(columns).ilike("email", pattern).limit(1).execute()
     return result.data[0] if result and result.data else None
 
 

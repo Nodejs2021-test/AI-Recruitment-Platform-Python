@@ -1,14 +1,15 @@
 from fastapi import APIRouter, Depends, Request, Response, UploadFile, File, Form, status
 from typing import Optional
 from urllib.parse import quote
-from app.models.candidates import (
+from app.core.security import get_current_user, require_role, get_client_ip
+from app.models.enums import Roles
+from app.schemas.candidates import (
     ApplyJobInput, RateSkillsInput, UpdateProfileInput,
     UpdateStatusInput, AddNoteInput, OptimizeResumeInput, AnalyzeCvInput
 )
-from app.services.candidates import CandidateService
-from app.services.resume_files import MAX_RESUME_SIZE_BYTES
-from app.core.constants import Roles
-from app.core.security import get_current_user, require_role, get_client_ip
+from app.services.application_service import ApplicationService
+from app.services.candidate_service import CandidateService
+from app.utils.resume_files import MAX_RESUME_SIZE_BYTES
 
 router = APIRouter(prefix="/api/candidates", tags=["candidates"])
 
@@ -21,7 +22,7 @@ async def apply_job(
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
     ip = get_client_ip(request)
-    return await CandidateService.apply_for_job(
+    return await ApplicationService.apply_for_job(
         job_id=payload.jobId,
         user_id=current_user["id"],
         ip=ip
@@ -60,7 +61,7 @@ async def rate_skills(
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
     ip = get_client_ip(request)
-    return await CandidateService.rate_candidate_skills(
+    return await ApplicationService.rate_candidate_skills(
         application_id=payload.applicationId,
         ratings=payload.ratings,
         user_id=current_user["id"],
@@ -110,14 +111,14 @@ async def delete_account(
 
 @router.get("/applications", status_code=status.HTTP_200_OK)
 async def get_applications(current_user: dict = Depends(require_role([Roles.CANDIDATE]))):
-    return await CandidateService.get_candidate_applications(user_id=current_user["id"])
+    return await ApplicationService.get_candidate_applications(user_id=current_user["id"])
 
 @router.get("/applications/{id}/rejection-feedback", status_code=status.HTTP_200_OK)
 async def get_rejection_feedback(
     id: int,
     current_user: dict = Depends(require_role([Roles.CANDIDATE]))
 ):
-    feedback = await CandidateService.generate_rejection_feedback(
+    feedback = await ApplicationService.generate_rejection_feedback(
         application_id=id,
         user_id=current_user["id"]
     )
@@ -161,14 +162,14 @@ async def download_resume(id: int, current_user: dict = Depends(get_current_user
 
 @router.get("/applicants", status_code=status.HTTP_200_OK)
 async def get_applicants(current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR]))):
-    return await CandidateService.get_applicants_list()
+    return await ApplicationService.get_applicants_list()
 
 @router.get("/applicants/{id}", status_code=status.HTTP_200_OK)
 async def get_applicant_details(
     id: int,
     current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR]))
 ):
-    return await CandidateService.get_applicant_details(application_id=id)
+    return await ApplicationService.get_applicant_details(application_id=id)
 
 @router.put("/applicants/{id}/status", status_code=status.HTTP_200_OK)
 async def update_status(
@@ -178,7 +179,7 @@ async def update_status(
     current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR]))
 ):
     ip = get_client_ip(request)
-    updated_app = await CandidateService.update_application_status(
+    updated_app = await ApplicationService.update_application_status(
         application_id=id,
         status=payload.status,
         notes=payload.notes,
@@ -193,7 +194,7 @@ async def add_note(
     payload: AddNoteInput,
     current_user: dict = Depends(require_role([Roles.ADMIN, Roles.HR]))
 ):
-    await CandidateService.add_application_note(
+    await ApplicationService.add_application_note(
         application_id=id,
         note=payload.note,
         hr_user_id=current_user["id"]
