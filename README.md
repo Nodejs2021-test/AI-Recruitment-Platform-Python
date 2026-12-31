@@ -68,3 +68,19 @@ python -m pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 The tests use an in-memory database and never contact Supabase, Gemini or SMTP.
+
+## Docker
+The `Dockerfile` has two stages to run: `dev` reloads when code changes, `production` is the default.
+```bash
+docker build -t hiredesk-api .
+docker run --env-file .env -p 8001:8001 hiredesk-api
+```
+`.env` is never copied into the image. Pass its values when the container starts. `--env-file` keeps quotes as part of a value, so write values in `.env` without quotes.
+
+To run the frontend and backend together with live updates, use this from the folder that holds both projects:
+```bash
+docker compose -f docker-compose.dev.yml up --watch
+```
+
+## Releases
+GitHub Actions (`.github/workflows/ci.yml`) runs the tests and builds the production image for every pull request and every change to `main`.
